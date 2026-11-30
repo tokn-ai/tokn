@@ -189,6 +189,123 @@ async fn shared_frontend_reloads_routes_and_accepts_replacement_workers() {
     .success());
 }
 
+#[tokio::test]
+async fn reload_command_updates_connect_rules_on_a_proxy_only_frontend() {
+  const GREETING: &[u8] = b"local tunnel fixture";
+  let home = tempfile::tempdir().unwrap();
+  let path = home.path().join("config.toml");
+  let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let upstream_addr = upstream.local_addr().unwrap();
+  let proxy = free_address();
+  let original = format!(
+    r#"
+schema_version = 2
+[listeners.proxy]
+kind = "forward_proxy"
+bind = "{proxy}"
+client_auth = "none"
+default_http_action = {{ kind = "reject" }}
+default_connect = "reject"
+[service.persistence]
+enabled = false
+[service.models]
+enabled = false
+[service.logging]
+target = "stderr"
+level = "info"
+"#
+  );
+  fs::write(&path, &original).unwrap();
+  let mut frontend = frontend(home.path(), &path);
+  ready_frontend(&mut frontend, proxy, home.path()).await;
+  let mut worker = start(home.path(), &path);
+  tokio::time::timeout(WAIT, async {
+    loop {
+      let log = fs::read_to_string(home.path().join("stderr.log")).unwrap();
+      assert!(worker.try_wait().unwrap().is_none(), "{log}");
+      if log.contains("worker started; frontend owns traffic assignment") {
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .unwrap();
+
+  let upstream_task = tokio::spawn(async move {
+    for _ in 0..2 {
+      let (mut stream, _) = upstream.accept().await.unwrap();
+      stream.write_all(GREETING).await.unwrap();
+    }
+  });
+  let connect = |status: u16| async move {
+    tokio::time::timeout(WAIT, async {
+      let mut stream = TcpStream::connect(proxy).await.unwrap();
+      stream
+        .write_all(format!("CONNECT {upstream_addr} HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+      let mut head = Vec::new();
+      while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+      }
+      let head = String::from_utf8(head).unwrap();
+      assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+      if status == 200 {
+        let mut actual = vec![0; GREETING.len()];
+        stream.read_exact(&mut actual).await.unwrap();
+        assert_eq!(actual, GREETING);
+      }
+    })
+    .await
+    .unwrap();
+  };
+  let reload = || async {
+    let mut command = start_command(home.path(), &path, &["reload"], "reload-stderr.log");
+    let status = tokio::time::timeout(WAIT, command.wait()).await.unwrap().unwrap();
+    (
+      status.success(),
+      fs::read_to_string(home.path().join("reload-stderr.log")).unwrap(),
+    )
+  };
+
+  connect(403).await;
+  fs::write(
+    &path,
+    format!(
+      r#"{original}
+[[connect_rules]]
+id = "local-fixture"
+listener = "proxy"
+action = "tunnel"
+hosts = ["127.0.0.1"]
+ports = [{}]
+"#,
+      upstream_addr.port()
+    ),
+  )
+  .unwrap();
+  let (success, log) = reload().await;
+  assert!(success, "{log}");
+  connect(200).await;
+  assert!(frontend.try_wait().unwrap().is_none());
+  assert!(worker.try_wait().unwrap().is_none());
+
+  fs::write(&path, "[malformed").unwrap();
+  let (success, log) = reload().await;
+  assert!(!success, "{log}");
+  connect(200).await;
+
+  upstream_task.await.unwrap();
+  signal(&frontend, "-TERM");
+  assert!(tokio::time::timeout(WAIT, frontend.wait())
+    .await
+    .unwrap()
+    .unwrap()
+    .success());
+  assert_clean_exit(&mut worker, home.path()).await;
+}
+
 async fn ready_frontend(child: &mut Child, address: SocketAddr, home: &Path) {
   tokio::time::timeout(WAIT, async {
     while TcpStream::connect(address).await.is_err() {

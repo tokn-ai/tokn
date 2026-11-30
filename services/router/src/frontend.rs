@@ -1,5 +1,7 @@
 //! Stable client transport with request execution delegated to workers.
 
+pub(crate) mod connect_policy;
+pub(crate) mod policy;
 mod reload;
 
 pub(crate) use reload::LiveProxyIngress;
@@ -11,14 +13,13 @@ use crate::dispatch::{DispatchContext, RequestDispatcher, RequestOrigin};
 use crate::ingress_record::IngressRecorder;
 use crate::proxy::ingress::IngressSource;
 use crate::routing::{RoutingControl, UpdateWeights};
-use crate::v2::mounts::{ApiMounts, ApiOperation};
 use crate::v2::{AdminReloader, InboundConnectionInfo};
 use axum::extract::{Extension, Request, State};
 use axum::http::Method;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use std::collections::BTreeSet;
+use policy::AdmissionTable;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -26,8 +27,7 @@ use tokn_access::{AccessContext, AccessStore};
 use tokn_config::v2::ServiceSettings;
 use tokn_core::event::EventBus;
 use tokn_policy::{
-  ConnectAction, CredentialPolicy, ForwardProxyListenerPlan, GatewayPlan, IngressAuthority, ListenerId, ListenerPlan,
-  LlmApiListenerPlan,
+  ConnectAction, ForwardProxyListenerPlan, GatewayPlan, IngressAuthority, ListenerId, ListenerPlan, LlmApiListenerPlan,
 };
 
 pub struct Frontend {
@@ -57,7 +57,7 @@ impl Frontend {
     dispatcher: Arc<dyn RequestDispatcher>,
     events: Arc<EventBus>,
   ) -> anyhow::Result<Self> {
-    let generation = FrontendGeneration::build(&plan, &service, &access, &events, dispatcher, None)?;
+    let generation = FrontendGeneration::build(&plan, &service, &access, &events, dispatcher, None, None)?;
     let reload = FrontendReloadHandle::new(generation, service, access, events);
     let mut api = Vec::new();
     let mut proxy = Vec::new();
@@ -71,7 +71,7 @@ impl Frontend {
               .get::<Arc<ApiIngress>>()
               .expect("ingress snapshot installed");
             let policy = state.listener.cors();
-            state.mounts.get(parts.uri.path()).is_some_and(|entry| entry.enabled)
+            state.admission.get(parts.uri.path()).is_some_and(|entry| entry.enabled)
               && (policy.allowed_origins().contains(origin)
                 || (policy.allow_localhost() && crate::cors::is_localhost_origin(origin)))
           });
@@ -233,8 +233,7 @@ impl BoundFrontend {
 struct ApiIngress {
   listener_id: ListenerId,
   listener: LlmApiListenerPlan,
-  mounts: Arc<ApiMounts>,
-  client_credentials: Arc<BTreeSet<tokn_policy::ProfileId>>,
+  admission: Arc<AdmissionTable>,
   access: Arc<AccessStore>,
   dispatcher: Arc<dyn RequestDispatcher>,
   events: Arc<EventBus>,
@@ -256,12 +255,10 @@ async fn dispatch_api(
   mut request: Request,
 ) -> Response {
   let recorder = IngressRecorder::new(state.events.clone(), &request, connection, "requests");
-  let Some(entry) = state.mounts.get(request.uri().path()).filter(|entry| entry.enabled) else {
+  let Some(entry) = state.admission.get(request.uri().path()).filter(|entry| entry.enabled) else {
     return recorder.reject(ApiError::not_found("API path is not exposed"));
   };
-  let client_owned =
-    matches!(entry.operation, ApiOperation::Generate(_)) && state.client_credentials.contains(&entry.profile);
-  let access = if client_owned {
+  let access = if entry.client_credentials {
     Ok(AccessContext::unrestricted())
   } else {
     crate::dispatch::authenticate_api(state.listener.client_auth(), &state.access, request.headers_mut())

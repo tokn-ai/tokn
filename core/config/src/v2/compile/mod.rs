@@ -1,6 +1,9 @@
 #[cfg(feature = "std")]
 mod listeners;
+#[cfg(feature = "std")]
+pub use listeners::compile_connect_rules;
 mod path;
+pub use path::canonical_api_path;
 mod resources;
 #[cfg(feature = "std")]
 mod service;

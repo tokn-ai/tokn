@@ -107,7 +107,11 @@ fn address() -> SocketAddr {
 }
 
 fn config(api: SocketAddr, proxy: SocketAddr, ca: &Path, upstream: SocketAddr) -> tokn_config::v2::CompiledConfig {
-  tokn_config::v2::parse_config(
+  tokn_config::v2::compile_config(&raw_config(api, proxy, ca, upstream), Path::new("ipc-test.toml")).unwrap()
+}
+
+fn raw_config(api: SocketAddr, proxy: SocketAddr, ca: &Path, upstream: SocketAddr) -> tokn_config::v2::RawConfig {
+  tokn_config::v2::decode(
     &format!(
       r#"
 schema_version = 2
@@ -192,13 +196,36 @@ async fn wait_for_frontend(addr: SocketAddr) {
 }
 
 async fn intercepted(proxy: SocketAddr, cert: &Path, token: &str) -> tokio_rustls::client::TlsStream<TcpStream> {
+  let stream = open_connect(proxy, "api.example.test:443", token).await;
+  connect_intercepted_tls(stream, cert, "api.example.test").await
+}
+
+async fn open_connect(proxy: SocketAddr, authority: &str, token: &str) -> TcpStream {
   let mut stream = TcpStream::connect(proxy).await.unwrap();
-  stream.write_all(format!("CONNECT api.example.test:443 HTTP/1.1\r\nHost: api.example.test:443\r\nProxy-Authorization: Bearer {token}\r\n\r\n").as_bytes()).await.unwrap();
+  stream
+    .write_all(
+      format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Bearer {token}\r\n\r\n")
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
   let mut head = Vec::new();
-  while !head.ends_with(b"\r\n\r\n") {
-    head.push(stream.read_u8().await.unwrap());
-  }
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while !head.ends_with(b"\r\n\r\n") {
+      head.push(stream.read_u8().await.unwrap());
+    }
+  })
+  .await
+  .unwrap();
   assert!(head.starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&head));
+  stream
+}
+
+async fn connect_intercepted_tls(
+  stream: TcpStream,
+  cert: &Path,
+  host: &'static str,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
   let mut reader = std::io::BufReader::new(std::fs::File::open(cert).unwrap());
   let mut roots = rustls::RootCertStore::empty();
   for cert in rustls_pemfile::certs(&mut reader) {
@@ -210,10 +237,7 @@ async fn intercepted(proxy: SocketAddr, cert: &Path, token: &str) -> tokio_rustl
     .with_root_certificates(roots)
     .with_no_client_auth();
   tokio_rustls::TlsConnector::from(Arc::new(tls))
-    .connect(
-      rustls::pki_types::ServerName::try_from("api.example.test").unwrap(),
-      stream,
-    )
+    .connect(rustls::pki_types::ServerName::try_from(host).unwrap(), stream)
     .await
     .unwrap()
 }
@@ -926,6 +950,245 @@ async fn assert_untagged_worker_mount(path: &Path, current: &str, previous: &str
     let response = super::transport::exchange(path, request).await.unwrap();
     assert_eq!(response.status(), expected);
   }
+}
+
+async fn assert_relay_api(
+  client: &reqwest::Client,
+  api: SocketAddr,
+  active: &str,
+  inactive: &str,
+  allowed_origin: &str,
+  denied_origin: &str,
+) {
+  for (mount, expected) in [(active, StatusCode::OK), (inactive, StatusCode::NOT_FOUND)] {
+    let response = client
+      .post(format!("http://{api}{mount}/responses"))
+      .bearer_auth("client-token")
+      .body("{\"model\":\"test\"}")
+      .send()
+      .await
+      .unwrap();
+    assert_eq!(response.status(), expected, "API mount {mount}");
+    if expected == StatusCode::OK {
+      assert_eq!(response.text().await.unwrap(), "relay fixture");
+    }
+  }
+  for (mount, origin, expected) in [
+    (active, allowed_origin, Some(allowed_origin)),
+    (active, denied_origin, None),
+    (inactive, allowed_origin, None),
+  ] {
+    let response = client
+      .request(reqwest::Method::OPTIONS, format!("http://{api}{mount}/responses"))
+      .header("origin", origin)
+      .header("access-control-request-method", "POST")
+      .send()
+      .await
+      .unwrap();
+    let allow = response
+      .headers()
+      .get("access-control-allow-origin")
+      .map(|value| value.to_str().unwrap());
+    assert_eq!(allow, expected, "CORS for {origin} on {mount}");
+  }
+}
+
+#[tokio::test]
+async fn split_reload_publishes_the_worker_admission_policy_for_new_requests() {
+  use tokio::sync::Notify;
+  use tokn_config::v2::{self, RawBinding, RawBindingAction, RawConnectAction, RawConnectRule, RawCors, RawListener};
+
+  const REVISION: &str = "shared-source-revision";
+  const HOST: &str = "127.0.0.1";
+  const GREETING: &[u8] = b"opaque tunnel fixture";
+  const OLD_ORIGIN: &str = "https://before.example.test";
+  const NEW_ORIGIN: &str = "https://after.example.test";
+  const NEW_PROXY_LIMIT: usize = 32;
+  let tunnel = TcpListener::bind((HOST, 0)).await.unwrap();
+  let tunnel_addr = tunnel.local_addr().unwrap();
+  let tunnel_task = tokio::spawn(async move {
+    let (mut connection, _) = tunnel.accept().await.unwrap();
+    connection.write_all(GREETING).await.unwrap();
+    let probe = connection.read_u8().await.unwrap();
+    connection.write_u8(probe).await.unwrap();
+  });
+  let (upstream_addr, upstream_task) = upstream("relay fixture").await;
+  let ca = tempfile::tempdir().unwrap();
+  let api = address();
+  let proxy = address();
+  let source = Path::new("worker-admission-reload.toml");
+  let mut frontend_projection = raw_config(api, proxy, ca.path(), upstream_addr);
+  let set_cors = |projection: &mut v2::RawConfig, origin: &str| {
+    let RawListener::LlmApi { cors, .. } = projection.listeners.get_mut("api").unwrap() else {
+      panic!("fixture requires an API listener");
+    };
+    *cors = RawCors {
+      enabled: true,
+      allowed_origins: vec![origin.into()],
+      ..RawCors::default()
+    };
+  };
+  set_cors(&mut frontend_projection, OLD_ORIGIN);
+  let RawListener::ForwardProxy {
+    default_connect,
+    default_http_action,
+    ..
+  } = frontend_projection.listeners.get_mut("proxy").unwrap()
+  else {
+    panic!("fixture requires a proxy listener");
+  };
+  *default_connect = RawConnectAction::Tunnel;
+  *default_http_action = RawBindingAction::Reject {};
+  let mut worker_projection = frontend_projection.clone();
+  set_cors(&mut worker_projection, NEW_ORIGIN);
+  worker_projection
+    .profiles
+    .get_mut("relay")
+    .unwrap()
+    .binding
+    .as_mut()
+    .unwrap()
+    .path = Some("/next".into());
+  let RawListener::ForwardProxy {
+    request_body_max_bytes, ..
+  } = worker_projection.listeners.get_mut("proxy").unwrap()
+  else {
+    panic!("fixture requires a proxy listener");
+  };
+  *request_body_max_bytes = Some(NEW_PROXY_LIMIT);
+  worker_projection.connect_rules.push(RawConnectRule {
+    id: "intercept-fixture".into(),
+    listener: "proxy".into(),
+    action: RawConnectAction::Intercept,
+    hosts: vec![HOST.into()],
+    ports: vec![tunnel_addr.port()],
+  });
+  worker_projection.bindings.push(RawBinding {
+    id: "relay-fixture".into(),
+    listener: "proxy".into(),
+    action: RawBindingAction::Route {
+      profile: "relay".into(),
+    },
+    hosts: vec![HOST.into()],
+    path_prefixes: vec!["/v1".into()],
+    methods: vec!["POST".into()],
+    operations: vec![],
+  });
+  let frontend_config = v2::compile_config(&frontend_projection, source).unwrap();
+  let worker_config = v2::compile_config(&worker_projection, source).unwrap();
+  let build = |compiled: v2::CompiledConfig| {
+    let (plan, service) = compiled.into_parts();
+    build_worker_runtime_states(
+      plan,
+      service,
+      &[],
+      Arc::new(AccessStore::disabled()),
+      Arc::new(EventBus::noop()),
+    )
+    .unwrap()
+  };
+  let live = Arc::new(LiveRuntime::new(build(frontend_config.clone()), 0));
+  let info = live.worker_info("fixture");
+  let preparing = Arc::new(Notify::new());
+  let resume = Arc::new(Notify::new());
+  let worker_preparing = preparing.clone();
+  let worker_resume = resume.clone();
+  let prepare = WorkerReload::new(move |revision| {
+    let worker_config = worker_config.clone();
+    let preparing = worker_preparing.clone();
+    let resume = worker_resume.clone();
+    async move {
+      assert_eq!(revision, REVISION);
+      preparing.notify_one();
+      resume.notified().await;
+      Ok((build(worker_config), 0))
+    }
+  });
+  let worker = Worker::start_with(move |path, stopped| {
+    serve_reloadable_worker(path, live, info, prepare, async {
+      let _ = stopped.await;
+    })
+  })
+  .await;
+  let (plan, service) = frontend_config.into_parts();
+  let pool = Arc::new(WorkerPool::empty(&plan).unwrap());
+  pool.register(worker.endpoint("worker", 1)).await.unwrap();
+  let access = Arc::new(AccessStore::disabled());
+  let key = access.create_key("proxy", vec!["local".into()]).unwrap();
+  let frontend = Frontend::new(plan.clone(), service.clone(), access, pool.dispatcher()).unwrap();
+  let handle = frontend.reload_handle();
+  let (stop, stopped) = oneshot::channel();
+  let server = tokio::spawn(frontend.serve(async {
+    let _ = stopped.await;
+  }));
+  wait_for_frontend(proxy).await;
+  wait_for_frontend(api).await;
+
+  let authority = tunnel_addr.to_string();
+  let mut opaque = open_connect(proxy, &authority, &key.token).await;
+  let mut greeting = vec![0; GREETING.len()];
+  tokio::time::timeout(Duration::from_secs(5), opaque.read_exact(&mut greeting))
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(greeting, GREETING);
+
+  // The frontend submits its original projection for the same raw revision.
+  // Continue to admit old requests while the worker prepares its new projection.
+  let client = reqwest::Client::builder()
+    .no_proxy()
+    .timeout(Duration::from_secs(5))
+    .build()
+    .unwrap();
+  let (reload, ()) = tokio::join!(pool.reload(&handle, plan, &service, REVISION), async {
+    tokio::time::timeout(Duration::from_secs(5), preparing.notified())
+      .await
+      .unwrap();
+    assert_relay_api(&client, api, "/v1", "/next", OLD_ORIGIN, NEW_ORIGIN).await;
+    resume.notify_one();
+  });
+  assert_eq!(reload.unwrap().generation, 2);
+  assert_relay_api(&client, api, "/next", "/v1", NEW_ORIGIN, OLD_ORIGIN).await;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    opaque.write_u8(42).await.unwrap();
+    assert_eq!(opaque.read_u8().await.unwrap(), 42);
+  })
+  .await
+  .unwrap();
+  drop(opaque);
+  tunnel_task.await.unwrap();
+
+  let stream = open_connect(proxy, &authority, &key.token).await;
+  let tls = connect_intercepted_tls(stream, &ca.path().join("ca.crt"), HOST).await;
+  let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await.unwrap();
+  let connection = tokio::spawn(connection);
+  let mut request = request();
+  request.headers_mut().insert("host", authority.parse().unwrap());
+  let response = sender.send_request(request).await.unwrap();
+  assert_eq!(response.status(), StatusCode::OK);
+  assert_eq!(
+    to_bytes(Body::new(response.into_body()), 1024).await.unwrap(),
+    "relay fixture",
+  );
+  let requests = pool.status().workers[0].requests;
+  let oversized = Request::post("/v1/responses")
+    .header("host", &authority)
+    .body(Body::from(vec![b'x'; NEW_PROXY_LIMIT + 1]))
+    .unwrap();
+  let response = sender.send_request(oversized).await.unwrap();
+  assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+  to_bytes(Body::new(response.into_body()), 1024).await.unwrap();
+  assert_eq!(pool.status().workers[0].requests, requests);
+  drop(sender);
+  connection.abort();
+  stop.send(()).unwrap();
+  tokio::time::timeout(Duration::from_secs(5), server)
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  worker.stop().await;
+  upstream_task.abort();
 }
 
 #[tokio::test]

@@ -18,10 +18,13 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokn_router::ipc::{WorkerEndpoint, WorkerPool};
 use tokn_router::routing::{AbTestStatus, RolloutPolicy, RoutingControl};
+use tokn_router::v2::{AdminReloader, ReloadError, ReloadReport};
 
 // Optional capabilities extend control v2 without excluding older worker binaries.
 const CONTROL_PROTOCOL_VERSION: u32 = 2;
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(45);
+const RELOAD_CAPABILITY: &str = "config_reload_v1";
 const MESSAGE_LIMIT: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,6 +46,7 @@ pub struct FrontendInfo<S> {
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum ControlRequest {
   Inspect,
+  Reload,
   AbTestStatus,
   Retire,
   Register {
@@ -64,6 +68,7 @@ fn is_false(value: &bool) -> bool {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum ControlReply {
   Info { info: serde_json::Value },
+  Reloaded { generation: u64, accounts: usize },
   AbTest { ab_test: Option<AbTestStatus> },
   Registered,
   Retired,
@@ -112,11 +117,46 @@ async fn read_ab_test_status(path: &Path) -> Result<Option<AbTestStatus>> {
   .context("frontend A/B status timed out")?
 }
 
+/// Ask the running frontend to reload the configuration it started with.
+pub async fn reload(path: &Path) -> Result<ReloadReport> {
+  let info = inspect::<serde_json::Value>(path)
+    .await
+    .context("could not reach the running frontend. Start it with `tokn-gateway serve` for this configuration")?;
+  anyhow::ensure!(
+    info
+      .capabilities
+      .iter()
+      .any(|capability| capability == RELOAD_CAPABILITY),
+    "the running frontend does not support `tokn-gateway reload`. Upgrade and restart the frontend"
+  );
+  tokio::time::timeout(RELOAD_TIMEOUT, async {
+    let mut stream = UnixStream::connect(path)
+      .await
+      .context("could not reconnect to the frontend for configuration reload")?;
+    write_message(&mut stream, &ControlRequest::Reload).await?;
+    let reply = read_message(&mut BufReader::new(stream))
+      .await
+      .context("could not read the configuration reload response. The frontend may have applied the reload")?;
+    match reply {
+      ControlReply::Reloaded { generation, accounts } => Ok(ReloadReport {
+        status: "reloaded",
+        generation,
+        accounts,
+      }),
+      ControlReply::Error { message } => anyhow::bail!(message),
+      _ => anyhow::bail!("invalid frontend configuration reload response. The frontend may have applied the reload"),
+    }
+  })
+  .await
+  .context("timed out waiting for configuration reload. The frontend may still complete it")?
+}
+
 pub(super) struct ControlHost {
   info: serde_json::Value,
   pool: Arc<WorkerPool>,
   owner: Option<Arc<FrontendOwner>>,
   default_rollout: RolloutPolicy,
+  reloader: AdminReloader,
 }
 
 impl ControlHost {
@@ -126,13 +166,14 @@ impl ControlHost {
     owner: Option<Arc<FrontendOwner>>,
     default_rollout: RolloutPolicy,
     maintenance_requests_dir: Option<PathBuf>,
+    reloader: AdminReloader,
   ) -> Result<Self> {
     Ok(Self {
       info: serde_json::to_value(FrontendInfo {
         protocol_version: CONTROL_PROTOCOL_VERSION,
         supports_ab_test: true,
         supports_ab_test_status: true,
-        capabilities: vec!["rollout_policy_v1".into()],
+        capabilities: vec!["rollout_policy_v1".into(), RELOAD_CAPABILITY.into()],
         frontend_pid: std::process::id(),
         args: settings,
         maintenance_requests_dir,
@@ -140,6 +181,7 @@ impl ControlHost {
       pool,
       owner,
       default_rollout,
+      reloader,
     })
   }
 }
@@ -173,6 +215,24 @@ impl ControlHost {
           },
         )
         .await
+      }
+      ControlRequest::Reload => {
+        let reply = match self.reloader.reload().await {
+          Ok(report) => ControlReply::Reloaded {
+            generation: report.generation,
+            accounts: report.accounts,
+          },
+          Err(error @ ReloadError::Invalid(_)) => {
+            tracing::warn!(%error, "frontend configuration reload failed");
+            ControlReply::Error {
+              message: "configuration reload failed. See frontend logs".into(),
+            }
+          }
+          Err(error) => ControlReply::Error {
+            message: error.to_string(),
+          },
+        };
+        write_message(stream.get_mut(), &reply).await
       }
       ControlRequest::Register {
         worker_id,

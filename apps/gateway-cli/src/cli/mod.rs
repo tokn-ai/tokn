@@ -57,6 +57,9 @@ pub enum Cmd {
   Headers(headers::HeadersArgs),
   /// Serve the configured API and proxy listeners
   Serve(serve::ServeArgs),
+  /// Reload the running gateway configuration
+  #[cfg(unix)]
+  Reload,
   /// Run fixed public listeners and accept workers from any gateway version.
   #[cfg(unix)]
   Frontend(serve::ServeArgs),
@@ -97,6 +100,11 @@ impl Cli {
       logging::init_basic();
       return history::run(cfg_path, command).map_err(Error::from);
     }
+    #[cfg(unix)]
+    if matches!(&self.cmd, Cmd::Reload) {
+      // Only the running frontend needs to read and validate the edited configuration.
+      return lifecycle::reload(cfg_path.as_deref()).await.map_err(Error::from);
+    }
     if matches!(&self.cmd, Cmd::Config(args) if args.requires_pristine_startup()) {
       let Cmd::Config(args) = self.cmd else {
         unreachable!("the pristine startup predicate only matches config commands")
@@ -124,6 +132,8 @@ impl Cli {
       Cmd::ApiKey(c) => api_key::run(c).await,
       Cmd::Headers(a) => headers::run(cfg_path, a).await,
       Cmd::Serve(args) => serve_gateway(cfg_path, args).await,
+      #[cfg(unix)]
+      Cmd::Reload => unreachable!("reload is dispatched before configuration startup"),
       #[cfg(unix)]
       Cmd::Frontend(a) => lifecycle::frontend(cfg_path, a).await,
       #[cfg(unix)]

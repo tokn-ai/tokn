@@ -64,6 +64,25 @@ pub(super) fn canonical_path_prefix(raw: &str, location: &str) -> Result<String,
   Ok(canonical)
 }
 
+/// Validate a literal API path, normalize percent-escape case and remove trailing slashes.
+pub fn canonical_api_path(raw: &str, location: &str) -> Result<String, CompileError> {
+  let mut path = canonical_path_prefix(raw, location)?;
+  path.truncate(path.trim_end_matches('/').len());
+  if path.is_empty() || path.contains("//") || path.split('/').any(|segment| segment.contains(['{', '}', '*'])) {
+    return Err(invalid_value(
+      location.to_string(),
+      "API bindings require a literal, non-root path without empty segments",
+    ));
+  }
+  if path == "/healthz" || path.starts_with("/healthz/") || path == "/admin" || path.starts_with("/admin/") {
+    return Err(invalid_value(
+      location.to_string(),
+      "API binding overlaps a reserved health or admin path",
+    ));
+  }
+  Ok(path)
+}
+
 fn is_rfc3986_pchar(byte: u8) -> bool {
   byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&byte)
 }

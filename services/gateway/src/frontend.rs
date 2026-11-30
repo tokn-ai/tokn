@@ -16,7 +16,7 @@ use tokn_maintenance::ArchiveEventHandler;
 use tokn_router::frontend::BoundFrontend;
 use tokn_router::ipc::WorkerPool;
 use tokn_router::routing::RolloutPolicy;
-use tokn_router::v2::ReloadError;
+use tokn_router::v2::{AdminReloader, ReloadError};
 
 struct OwnedSocket {
   path: PathBuf,
@@ -44,6 +44,7 @@ pub struct Gateway {
   persistence: PersistencePlan,
   events: Arc<EventBus>,
   handlers: Vec<Box<dyn EventHandler>>,
+  reloader: AdminReloader,
 }
 
 impl Gateway {
@@ -88,7 +89,7 @@ impl Gateway {
     }
     let handle = frontend.reload_handle();
     let reload_pool = pool.clone();
-    let reloader = tokn_router::v2::AdminReloader::new(move || {
+    let reloader = AdminReloader::new(move || {
       let candidate = candidate.clone();
       let handle = handle.clone();
       let pool = reload_pool.clone();
@@ -102,7 +103,7 @@ impl Gateway {
     });
     let frontend = frontend
       .with_routing_control(pool.clone())
-      .with_admin_reloader(reloader);
+      .with_admin_reloader(reloader.clone());
     let frontend = frontend.bind().await?;
     let listener = UnixListener::bind(&path).with_context(|| {
       format!(
@@ -127,6 +128,7 @@ impl Gateway {
       persistence,
       events,
       handlers,
+      reloader,
     })
   }
 
@@ -163,6 +165,7 @@ impl Gateway {
       self.owner.clone(),
       default_rollout,
       maintenance_requests_dir,
+      self.reloader,
     )?;
     let control = host.serve(self.listener, worker_shutdown);
     let public = self.frontend.serve(async move {

@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::Instant;
-use tokn_policy::GatewayPlan;
+use tokn_policy::{GatewayPlan, ListenerPlan};
 
 #[derive(Clone, Debug)]
 pub struct WorkerEndpoint {
@@ -550,8 +550,21 @@ impl WorkerPool {
         "the active worker does not support configuration reload".into(),
       ));
     }
-    let expected = WorkerInfo::new(&plan, "frontend").map_err(invalid)?;
+    let mut expected = WorkerInfo::new(&plan, "frontend").map_err(invalid)?;
     let lease = GenerationLease::prepare(&worker.socket_path, revision).await?;
+    if lease.frontend_policy.is_none()
+      && plan
+        .listeners()
+        .values()
+        .any(|listener| matches!(listener, ListenerPlan::ForwardProxy(_)))
+    {
+      return Err(ReloadError::RestartRequired(
+        "upgrade the active worker to a build that supports CONNECT policy reload before retrying".into(),
+      ));
+    }
+    if let Some(admission) = lease.frontend_policy.as_ref().and_then(|policy| policy.api_admission()) {
+      expected.api_admission = admission.to_vec();
+    }
     // Independently verify the runtime that will execute the newly admitted requests.
     verify_generation(&worker, &expected, Some(&lease))
       .await
@@ -561,7 +574,7 @@ impl WorkerPool {
       pool: self.clone(),
       generation: next.clone(),
     });
-    let prepared = frontend.prepare(&plan, service, dispatcher)?;
+    let prepared = frontend.prepare_with_policy(&plan, service, dispatcher, lease.frontend_policy.as_ref())?;
     let report = {
       let mut routing = self.routing.write();
       if routing.generation != generation {

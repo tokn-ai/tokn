@@ -54,13 +54,23 @@ also logged during startup.
 
 Native v2 configs declare their listeners directly. Use `frontend` or `serve`
 without `--with-proxy`; `worker start` needs no listener flags for either schema.
-To apply routing or profile edits, send `POST /admin/config/reload` with
-`x-tokn-admin: reload` to a loopback API listener. Once the worker has prepared
-the same configuration, the frontend publishes the new policies for new requests.
-Reload requires a single current worker. The endpoint returns `409` during an
-A/B experiment, when the worker reads a different config, or when its version
-doesn't support reload. The existing configuration stays active.
-Changing listener addresses, authentication, or TLS requires a restart, as does
+To apply routing and frontend policy edits on Unix, run
+`tokn-gateway reload` with the same `--config` path used to start the frontend.
+The command uses the local control socket and works for proxy-only gateways.
+A loopback API listener also accepts `POST /admin/config/reload` with
+`x-tokn-admin: reload`. Once the worker has prepared the same configuration,
+it supplies its effective CONNECT rules, API admission and credential handling,
+CORS, and per-proxy request-body limits. The frontend publishes the policy
+together with the matching worker generation. New CONNECTs use the published
+rules, and established opaque tunnels keep their original decision. Both the
+frontend and worker need to support the full policy exchange. When either peer
+supports only the earlier policy protocol, the exchange covers CONNECT rules.
+Reload requires a single current worker. For forward proxies, both builds must
+support exchanging at least CONNECT rules.
+The endpoint returns `409` during an A/B experiment, when the worker reads a
+different config, or when its version doesn't support reload. The existing
+configuration stays active.
+Changing listener addresses, authentication mode, or TLS requires a restart, as does
 adding the legacy proxy to a running frontend.
 
 Tokn Desktop runs the bundled `tokn-gateway serve` and holds a private pipe to

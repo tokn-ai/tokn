@@ -37,6 +37,22 @@ impl LiveRuntime {
 
 impl RuntimeGeneration {
   #[cfg(unix)]
+  pub(crate) fn frontend_connect_policy(&self) -> crate::frontend::connect_policy::ConnectPolicy {
+    crate::frontend::connect_policy::ConnectPolicy::from_listeners(
+      self.forward_proxy.iter().map(|(id, state)| (id, &state.listener)),
+    )
+  }
+
+  #[cfg(unix)]
+  pub(crate) fn frontend_policy(&self) -> crate::frontend::policy::FrontendPolicy {
+    crate::frontend::policy::FrontendPolicy::from_listeners(
+      self.api_admission(),
+      self.llm_api.iter().map(|(id, state)| (id, &state.listener)),
+      self.forward_proxy.iter().map(|(id, state)| (id, &state.listener)),
+    )
+  }
+
+  #[cfg(unix)]
   pub(crate) fn worker_info(&self, version: impl Into<String>) -> crate::ipc::WorkerInfo {
     let listeners = self
       .llm_api
@@ -52,32 +68,29 @@ impl RuntimeGeneration {
         client_auth: crate::ipc::auth_name(state.listener.client_auth()),
       }))
       .collect();
-    let api_admission = self
-      .llm_api
-      .values()
-      .next()
-      .map(|state| {
-        state
-          .mounts
-          .entries()
-          .map(|(path, entry)| crate::ipc::ApiAdmission {
-            path: path.into(),
-            enabled: entry.enabled,
-            client_credentials: matches!(entry.operation, mounts::ApiOperation::Generate(_))
-              && state
-                .profiles
-                .get(&entry.profile)
-                .is_some_and(|profile| profile.credential_policy == CredentialPolicy::Client),
-          })
-          .collect()
-      })
-      .unwrap_or_default();
     crate::ipc::WorkerInfo {
       protocol_version: crate::ipc::PROTOCOL_VERSION,
       version: version.into(),
       listeners,
-      api_admission,
+      api_admission: self.api_admission(),
     }
+  }
+
+  #[cfg(unix)]
+  fn api_admission(&self) -> Vec<crate::ipc::ApiAdmission> {
+    self
+      .llm_api
+      .values()
+      .next()
+      .map(|state| {
+        state.mounts.admission(|profile| {
+          state
+            .profiles
+            .get(profile)
+            .is_some_and(|profile| profile.credential_policy == CredentialPolicy::Client)
+        })
+      })
+      .unwrap_or_default()
   }
 }
 

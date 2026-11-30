@@ -61,9 +61,21 @@ impl ApiMounts {
     Ok(mounts)
   }
 
-  #[cfg(unix)]
-  pub(crate) fn entries(&self) -> impl Iterator<Item = (&str, &MountedEndpoint)> {
-    self.paths.iter().map(|(path, entry)| (path.as_str(), entry))
+  /// Describe what ingress must admit before dispatch to this mount table.
+  pub(crate) fn admission(
+    &self,
+    uses_client_credentials: impl Fn(&ProfileId) -> bool,
+  ) -> Vec<crate::frontend::policy::ApiAdmission> {
+    self
+      .paths
+      .iter()
+      .map(|(path, entry)| crate::frontend::policy::ApiAdmission {
+        path: path.clone(),
+        enabled: entry.enabled,
+        client_credentials: matches!(entry.operation, ApiOperation::Generate(_))
+          && uses_client_credentials(&entry.profile),
+      })
+      .collect()
   }
 
   pub(crate) fn get(&self, path: &str) -> Option<&MountedEndpoint> {
@@ -73,7 +85,7 @@ impl ApiMounts {
 
 // Normalize hex case only. Never decode escaped slashes or alias distinct raw
 // paths: doing so could cross a profile's API namespace.
-fn canonical_path(path: &str) -> Cow<'_, str> {
+pub(crate) fn canonical_path(path: &str) -> Cow<'_, str> {
   if !path.contains('%') {
     return Cow::Borrowed(path);
   }
