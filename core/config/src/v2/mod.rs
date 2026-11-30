@@ -14,6 +14,7 @@ mod logging;
 mod models;
 mod raw;
 
+pub use compile::canonical_api_path;
 #[cfg(feature = "std")]
 pub use compile::compile_connect_rules;
 #[cfg(feature = "std")]

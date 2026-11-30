@@ -1,4 +1,4 @@
-use super::connect_policy::ConnectPolicy;
+use super::policy::{AppliedPolicy, FrontendPolicy};
 use super::*;
 use crate::v2::ReloadError;
 use arc_swap::ArcSwap;
@@ -18,25 +18,14 @@ impl FrontendGeneration {
     events: &Arc<EventBus>,
     dispatcher: Arc<dyn RequestDispatcher>,
     previous: Option<&Self>,
-    connect_policy: Option<&ConnectPolicy>,
+    policy: Option<&FrontendPolicy>,
   ) -> anyhow::Result<Self> {
-    let mut proxy_listeners = connect_policy
-      .map(|policy| policy.apply(plan))
-      .transpose()?
-      .unwrap_or_default();
-    let mounts = Arc::new(ApiMounts::new(plan)?);
-    let client_credentials = Arc::new(
-      plan
-        .profiles()
-        .iter()
-        .filter_map(|(id, profile)| {
-          plan
-            .route(profile.route())
-            .filter(|route| route.credential_policy() == CredentialPolicy::Client)
-            .map(|_| id.clone())
-        })
-        .collect(),
-    );
+    let AppliedPolicy {
+      admission,
+      mut cors,
+      mut proxy_listeners,
+    } = AppliedPolicy::build(plan, policy)?;
+    let admission = Arc::new(admission);
     let mut api = BTreeMap::new();
     let mut proxy = BTreeMap::new();
     for (id, listener) in plan.listeners() {
@@ -46,9 +35,11 @@ impl FrontendGeneration {
             id.clone(),
             Arc::new(ApiIngress {
               listener_id: id.clone(),
-              listener: listener.clone(),
-              mounts: mounts.clone(),
-              client_credentials: Arc::clone(&client_credentials),
+              listener: match cors.remove(id) {
+                Some(cors) => listener.clone().with_cors(cors),
+                None => listener.clone(),
+              },
+              admission: admission.clone(),
               access: access.clone(),
               events: events.clone(),
               dispatcher: dispatcher.clone(),
@@ -146,15 +137,15 @@ impl FrontendReloadHandle {
     service: &ServiceSettings,
     dispatcher: Arc<dyn RequestDispatcher>,
   ) -> Result<PreparedFrontend, ReloadError> {
-    self.prepare_with_connect_policy(plan, service, dispatcher, None)
+    self.prepare_with_policy(plan, service, dispatcher, None)
   }
 
-  pub(crate) fn prepare_with_connect_policy(
+  pub(crate) fn prepare_with_policy(
     &self,
     plan: &GatewayPlan,
     service: &ServiceSettings,
     dispatcher: Arc<dyn RequestDispatcher>,
-    connect_policy: Option<&ConnectPolicy>,
+    policy: Option<&FrontendPolicy>,
   ) -> Result<PreparedFrontend, ReloadError> {
     crate::v2::ensure_service_reload_compatible(&self.service, service)?;
     let previous = self.current.load();
@@ -166,7 +157,7 @@ impl FrontendReloadHandle {
       &self.events,
       dispatcher,
       Some(&previous),
-      connect_policy,
+      policy,
     )
     .map_err(|e| ReloadError::Invalid(e.to_string()))?;
     Ok(PreparedFrontend {

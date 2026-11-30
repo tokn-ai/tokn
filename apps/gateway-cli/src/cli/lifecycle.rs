@@ -35,6 +35,15 @@ fn runtime_dir(config: Option<&Path>) -> Result<PathBuf> {
   tokn_gateway::supervision::runtime_dir(config.path())
 }
 
+pub async fn reload(config: Option<&Path>) -> Result<()> {
+  let path = config.map_or_else(tokn_config::paths::config_path, |path| Ok(path.to_path_buf()))?;
+  let dir = tokn_gateway::supervision::existing_runtime_dir(&path)
+    .context("locate the running frontend for this configuration")?;
+  let report = tokn_gateway::control::reload(&tokn_gateway::control::control_socket_path(&dir)).await?;
+  println!("Reloaded configuration (generation {})", report.generation);
+  Ok(())
+}
+
 pub async fn frontend(config: Option<PathBuf>, args: ServeArgs) -> Result<()> {
   let shutdown = ShutdownSignal::new()?;
   anyhow::ensure!(args.worker_socket.is_none(), "frontend does not accept --worker-socket");

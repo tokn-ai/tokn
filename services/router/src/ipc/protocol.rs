@@ -32,37 +32,11 @@ pub struct WorkerInfo {
   pub api_admission: Vec<ApiAdmission>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ApiAdmission {
-  pub path: String,
-  pub enabled: bool,
-  pub client_credentials: bool,
-}
+pub use crate::frontend::policy::ApiAdmission;
 
 impl WorkerInfo {
   pub fn new(plan: &GatewayPlan, version: impl Into<String>) -> Result<Self> {
-    let mounts = crate::v2::mounts::ApiMounts::new(plan)?;
-    let api_admission = if plan
-      .listeners()
-      .values()
-      .any(|listener| matches!(listener, ListenerPlan::LlmApi(_)))
-    {
-      mounts
-        .entries()
-        .map(|(path, entry)| ApiAdmission {
-          path: path.into(),
-          enabled: entry.enabled,
-          client_credentials: matches!(entry.operation, crate::v2::mounts::ApiOperation::Generate(_))
-            && plan
-              .profile(&entry.profile)
-              .and_then(|profile| plan.route(profile.route()))
-              .is_some_and(|route| route.credential_policy() == tokn_policy::CredentialPolicy::Client),
-        })
-        .collect()
-    } else {
-      Vec::new()
-    };
+    let api_admission = ApiAdmission::from_plan(plan)?;
     Ok(Self {
       protocol_version: PROTOCOL_VERSION,
       version: version.into(),

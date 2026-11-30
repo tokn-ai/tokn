@@ -5,9 +5,10 @@
 use super::transport::ConnectionTask;
 use super::WorkerInfo;
 use crate::frontend::connect_policy::ConnectPolicy;
+use crate::frontend::policy::FrontendPolicy;
 use crate::v2::{LiveRuntime, ReloadError, RuntimeGeneration, RuntimeStates};
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -29,9 +30,56 @@ pub(super) const PREPARE_PATH: &str = "/_tokn/prepare-reload";
 const UPGRADE: &str = "tokn-reload-v1";
 const REVISION: &str = "x-tokn-ipc-config-revision";
 const ACCOUNTS: &str = "x-tokn-ipc-accounts";
+const FRONTEND_POLICY: &str = "x-tokn-ipc-frontend-policy";
+const FRONTEND_POLICY_VERSION: &str = "1";
 const FRONTEND_CONNECT_POLICY: &str = "x-tokn-ipc-frontend-connect-policy";
 const FRONTEND_CONNECT_POLICY_VERSION: &str = "1";
+const MAX_FRONTEND_POLICY_BYTES: usize = 256 * 1024;
 const MAX_FRONTEND_CONNECT_POLICY_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrontendPolicyFormat {
+  Full,
+  ConnectOnly,
+}
+
+impl FrontendPolicyFormat {
+  fn header(self) -> (&'static str, &'static str) {
+    match self {
+      Self::Full => (FRONTEND_POLICY, FRONTEND_POLICY_VERSION),
+      Self::ConnectOnly => (FRONTEND_CONNECT_POLICY, FRONTEND_CONNECT_POLICY_VERSION),
+    }
+  }
+
+  fn limit(self) -> usize {
+    match self {
+      Self::Full => MAX_FRONTEND_POLICY_BYTES,
+      Self::ConnectOnly => MAX_FRONTEND_CONNECT_POLICY_BYTES,
+    }
+  }
+
+  fn requested(headers: &HeaderMap) -> Option<Self> {
+    [Self::Full, Self::ConnectOnly].into_iter().find(|format| {
+      let (name, version) = format.header();
+      headers.get(name).is_some_and(|value| value == version)
+    })
+  }
+
+  fn echoed(headers: &HeaderMap, requested: bool) -> Result<Option<Self>, ReloadError> {
+    let mut echoes = [Self::Full, Self::ConnectOnly].into_iter().flat_map(|format| {
+      let (name, version) = format.header();
+      headers
+        .get_all(name)
+        .into_iter()
+        .map(move |value| (format, value == version))
+    });
+    match (echoes.next(), echoes.next()) {
+      (Some((format, true)), None) if requested => Ok(Some(format)),
+      (None, None) => Ok(None),
+      _ => Err(invalid("invalid worker frontend policy negotiation")),
+    }
+  }
+}
 
 type WorkerFuture = Pin<Box<dyn Future<Output = Result<(RuntimeStates, usize), ReloadError>> + Send>>;
 
@@ -111,17 +159,20 @@ impl WorkerGenerations {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
       }
     };
-    let frontend_connect_policy = if request.uri().path() == PREPARE_PATH
-      && request
-        .headers()
-        .get(FRONTEND_CONNECT_POLICY)
-        .is_some_and(|value| value == FRONTEND_CONNECT_POLICY_VERSION)
-    {
-      let policy = prepared.generation.frontend_connect_policy();
-      let Ok(bytes) = serde_json::to_vec(&policy) else {
+    let format = if request.uri().path() == PREPARE_PATH {
+      FrontendPolicyFormat::requested(request.headers())
+    } else {
+      None
+    };
+    let frontend_policy = if let Some(format) = format {
+      let encoded = match format {
+        FrontendPolicyFormat::Full => serde_json::to_vec(&prepared.generation.frontend_policy()),
+        FrontendPolicyFormat::ConnectOnly => serde_json::to_vec(&prepared.generation.frontend_connect_policy()),
+      };
+      let Ok(bytes) = encoded else {
         return StatusCode::UNPROCESSABLE_ENTITY.into_response();
       };
-      if bytes.len() > MAX_FRONTEND_CONNECT_POLICY_BYTES {
+      if bytes.len() > format.limit() {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
       }
       Some(bytes)
@@ -139,15 +190,16 @@ impl WorkerGenerations {
       .header(header::UPGRADE, UPGRADE)
       .header(GENERATION_HEADER, id.to_string())
       .header(ACCOUNTS, accounts);
-    if frontend_connect_policy.is_some() {
-      response = response.header(FRONTEND_CONNECT_POLICY, FRONTEND_CONNECT_POLICY_VERSION);
+    if let Some(format) = format {
+      let (name, version) = format.header();
+      response = response.header(name, version);
     }
     tokio::spawn(async move {
       let lease = async {
         let mut socket = TokioIo::new(upgrade.await?);
         // Only negotiated peers exchange the candidate generation's policy
         // before the existing one-byte activation acknowledgement protocol.
-        if let Some(bytes) = frontend_connect_policy {
+        if let Some(bytes) = frontend_policy {
           socket.write_u32(bytes.len() as u32).await?;
           socket.write_all(&bytes).await?;
         }
@@ -172,7 +224,7 @@ impl WorkerGenerations {
 pub(super) struct GenerationLease {
   pub id: String,
   pub accounts: usize,
-  pub frontend_connect_policy: Option<ConnectPolicy>,
+  pub frontend_policy: Option<FrontendPolicy>,
   socket: Mutex<TokioIo<hyper::upgrade::Upgraded>>,
 }
 
@@ -202,6 +254,7 @@ impl GenerationLease {
     let request = match revision {
       Some(revision) => Request::post(PREPARE_PATH)
         .header(REVISION, revision)
+        .header(FRONTEND_POLICY, FRONTEND_POLICY_VERSION)
         .header(FRONTEND_CONNECT_POLICY, FRONTEND_CONNECT_POLICY_VERSION),
       None => Request::post(PIN_PATH),
     }
@@ -225,7 +278,7 @@ impl GenerationLease {
         });
       }
       StatusCode::UNPROCESSABLE_ENTITY => return Err(ReloadError::Invalid("worker configuration is invalid".into())),
-      StatusCode::PAYLOAD_TOO_LARGE => return Err(invalid("worker CONNECT policy exceeds the IPC size limit")),
+      StatusCode::PAYLOAD_TOO_LARGE => return Err(invalid("worker frontend policy exceeds the IPC size limit")),
       _ => {
         return Err(ReloadError::RestartRequired(
           "the active worker does not support configuration reload".into(),
@@ -241,21 +294,17 @@ impl GenerationLease {
     };
     let id = Uuid::parse_str(field(GENERATION_HEADER)?).map_err(invalid)?.to_string();
     let accounts = field(ACCOUNTS)?.parse().map_err(invalid)?;
-    let has_frontend_connect_policy = match response.headers().get(FRONTEND_CONNECT_POLICY) {
-      Some(value) if revision.is_some() && value == FRONTEND_CONNECT_POLICY_VERSION => true,
-      Some(_) => return Err(invalid("invalid worker CONNECT policy negotiation")),
-      None => false,
-    };
+    let format = FrontendPolicyFormat::echoed(response.headers(), revision.is_some())?;
     let mut socket = TokioIo::new(hyper::upgrade::on(&mut response).await.map_err(invalid)?);
-    let frontend_connect_policy = if has_frontend_connect_policy {
-      Some(read_frontend_connect_policy(&mut socket).await?)
+    let frontend_policy = if let Some(format) = format {
+      Some(read_frontend_policy(&mut socket, format).await?)
     } else {
       None
     };
     Ok(Arc::new(Self {
       id,
       accounts,
-      frontend_connect_policy,
+      frontend_policy,
       socket: Mutex::new(socket),
     }))
   }
@@ -283,14 +332,27 @@ impl GenerationLease {
   }
 }
 
-async fn read_frontend_connect_policy(socket: &mut (impl AsyncRead + Unpin)) -> Result<ConnectPolicy, ReloadError> {
+async fn read_frontend_policy(
+  socket: &mut (impl AsyncRead + Unpin),
+  format: FrontendPolicyFormat,
+) -> Result<FrontendPolicy, ReloadError> {
   let size = socket.read_u32().await.map_err(invalid)? as usize;
-  if size == 0 || size > MAX_FRONTEND_CONNECT_POLICY_BYTES {
-    return Err(invalid("invalid worker CONNECT policy size"));
+  if size == 0 || size > format.limit() {
+    return Err(invalid("invalid worker frontend policy size"));
   }
   let mut bytes = vec![0; size];
   socket.read_exact(&mut bytes).await.map_err(invalid)?;
-  serde_json::from_slice(&bytes).map_err(|_| invalid("invalid worker CONNECT policy"))
+  let policy = match format {
+    FrontendPolicyFormat::Full => serde_json::from_slice::<FrontendPolicy>(&bytes),
+    FrontendPolicyFormat::ConnectOnly => {
+      serde_json::from_slice::<ConnectPolicy>(&bytes).map(FrontendPolicy::from_connect_only)
+    }
+  }
+  .map_err(|_| invalid("invalid worker frontend policy"))?;
+  if format == FrontendPolicyFormat::Full && policy.api_admission().is_none() {
+    return Err(invalid("incomplete worker frontend policy"));
+  }
+  Ok(policy)
 }
 
 pub(super) fn invalid(error: impl std::fmt::Display) -> ReloadError {
@@ -301,33 +363,89 @@ pub(super) fn invalid(error: impl std::fmt::Display) -> ReloadError {
 mod tests {
   use super::*;
 
-  #[tokio::test]
-  async fn connect_policy_frame_leaves_activation_bytes_unread() {
-    let expected = ConnectPolicy::from_listeners(std::iter::empty());
-    let payload = serde_json::to_vec(&expected).unwrap();
-    let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
-    frame.extend_from_slice(&payload);
-    frame.push(1);
-    let mut input = frame.as_slice();
+  #[test]
+  fn frontend_policy_negotiation_prefers_full_and_requires_one_echo() {
+    let mut headers = HeaderMap::new();
+    assert_eq!(FrontendPolicyFormat::requested(&headers), None);
+    assert_eq!(FrontendPolicyFormat::echoed(&headers, true).unwrap(), None);
 
-    let actual = read_frontend_connect_policy(&mut input).await.unwrap();
-    assert_eq!(serde_json::to_vec(&actual).unwrap(), payload);
-    assert_eq!(input, &[1]);
+    headers.insert(
+      FRONTEND_CONNECT_POLICY,
+      FRONTEND_CONNECT_POLICY_VERSION.parse().unwrap(),
+    );
+    assert_eq!(
+      FrontendPolicyFormat::requested(&headers),
+      Some(FrontendPolicyFormat::ConnectOnly)
+    );
+    assert_eq!(
+      FrontendPolicyFormat::echoed(&headers, true).unwrap(),
+      Some(FrontendPolicyFormat::ConnectOnly)
+    );
+    assert!(FrontendPolicyFormat::echoed(&headers, false).is_err());
+
+    headers.insert(FRONTEND_POLICY, FRONTEND_POLICY_VERSION.parse().unwrap());
+    assert_eq!(
+      FrontendPolicyFormat::requested(&headers),
+      Some(FrontendPolicyFormat::Full)
+    );
+    assert!(FrontendPolicyFormat::echoed(&headers, true).is_err());
+
+    headers.remove(FRONTEND_CONNECT_POLICY);
+    assert_eq!(
+      FrontendPolicyFormat::echoed(&headers, true).unwrap(),
+      Some(FrontendPolicyFormat::Full)
+    );
+    headers.append(FRONTEND_POLICY, FRONTEND_POLICY_VERSION.parse().unwrap());
+    assert!(FrontendPolicyFormat::echoed(&headers, true).is_err());
+    headers.insert(FRONTEND_POLICY, "999".parse().unwrap());
+    assert!(FrontendPolicyFormat::echoed(&headers, true).is_err());
   }
 
   #[tokio::test]
-  async fn connect_policy_frame_rejects_empty_oversized_and_invalid_payloads() {
-    for size in [0, MAX_FRONTEND_CONNECT_POLICY_BYTES as u32 + 1] {
-      let frame = size.to_be_bytes();
+  async fn frontend_policy_frames_leave_activation_bytes_unread() {
+    let full = FrontendPolicy::from_listeners(Vec::new(), std::iter::empty(), std::iter::empty());
+    let connect = ConnectPolicy::from_listeners(std::iter::empty());
+    let full_payload = serde_json::to_vec(&full).unwrap();
+    let connect_payload = serde_json::to_vec(&connect).unwrap();
+    for (format, payload, incompatible) in [
+      (
+        FrontendPolicyFormat::Full,
+        full_payload,
+        FrontendPolicyFormat::ConnectOnly,
+      ),
+      (
+        FrontendPolicyFormat::ConnectOnly,
+        connect_payload,
+        FrontendPolicyFormat::Full,
+      ),
+    ] {
+      let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+      frame.extend_from_slice(&payload);
+      frame.push(1);
+      let mut input = frame.as_slice();
+
+      let actual = read_frontend_policy(&mut input, format).await.unwrap();
+      assert_eq!(actual.api_admission().is_some(), format == FrontendPolicyFormat::Full);
+      assert_eq!(input, &[1]);
+      assert!(read_frontend_policy(&mut frame.as_slice(), incompatible).await.is_err());
+    }
+  }
+
+  #[tokio::test]
+  async fn frontend_policy_frames_reject_empty_oversized_and_invalid_payloads() {
+    for format in [FrontendPolicyFormat::Full, FrontendPolicyFormat::ConnectOnly] {
+      for size in [0, format.limit() as u32 + 1] {
+        let frame = size.to_be_bytes();
+        assert_eq!(
+          read_frontend_policy(&mut frame.as_slice(), format).await.unwrap_err(),
+          invalid("invalid worker frontend policy size")
+        );
+      }
+      let mut invalid_frame = &[0, 0, 0, 1, b'{'][..];
       assert_eq!(
-        read_frontend_connect_policy(&mut frame.as_slice()).await.unwrap_err(),
-        invalid("invalid worker CONNECT policy size")
+        read_frontend_policy(&mut invalid_frame, format).await.unwrap_err(),
+        invalid("invalid worker frontend policy")
       );
     }
-    let mut invalid_frame = &[0, 0, 0, 1, b'{'][..];
-    assert_eq!(
-      read_frontend_connect_policy(&mut invalid_frame).await.unwrap_err(),
-      invalid("invalid worker CONNECT policy")
-    );
   }
 }

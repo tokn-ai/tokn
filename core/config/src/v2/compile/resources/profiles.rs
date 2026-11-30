@@ -103,20 +103,7 @@ fn compile_binding(name: &str, raw: Option<&RawProfileBinding>) -> Result<ApiBin
   };
   let path = raw.and_then(|binding| binding.path.as_deref()).unwrap_or(&default);
   let location = format!("profiles.{name}.binding.path");
-  let path = super::super::path::canonical_path_prefix(path, &location)?;
-  let path = path.trim_end_matches('/');
-  if path.is_empty() || path.contains("//") || path.split('/').any(|segment| segment.contains(['{', '}', '*'])) {
-    return Err(invalid_value(
-      location,
-      "API bindings require a literal, non-root path without empty segments",
-    ));
-  }
-  if path == "/healthz" || path.starts_with("/healthz/") || path == "/admin" || path.starts_with("/admin/") {
-    return Err(invalid_value(
-      location,
-      "API binding overlaps a reserved health or admin path",
-    ));
-  }
+  let path = super::super::path::canonical_api_path(path, &location)?;
   let values = raw.and_then(|binding| binding.endpoints.as_ref());
   let mut endpoints = BTreeSet::new();
   for endpoint in values

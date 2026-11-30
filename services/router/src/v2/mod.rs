@@ -121,7 +121,7 @@ impl AdminReloader {
     }
   }
 
-  async fn reload(&self) -> Result<ReloadReport, ReloadError> {
+  pub async fn reload(&self) -> Result<ReloadReport, ReloadError> {
     (self.reload)().await
   }
 }

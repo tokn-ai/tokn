@@ -1,6 +1,140 @@
 use super::*;
 
 #[tokio::test]
+async fn reload_reports_generation_and_sanitizes_invalid_config_errors() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = control_socket_path(directory.path());
+  let listener = UnixListener::bind(&path).unwrap();
+  let compiled = tokn_config::v2::parse_config(
+    "schema_version = 2\n[defaults]\n[listeners.api]\nkind = 'llm_api'\nbind = '127.0.0.1:4141'\nclient_auth = 'none'",
+    Path::new("config.toml"),
+  )
+  .unwrap();
+  let pool = Arc::new(WorkerPool::empty(compiled.gateway()).unwrap());
+  let attempts = std::sync::atomic::AtomicUsize::new(0);
+  let reloader = AdminReloader::new(move || {
+    let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    async move {
+      if attempt == 0 {
+        Ok(ReloadReport {
+          status: "reloaded",
+          generation: 8,
+          accounts: 3,
+        })
+      } else {
+        Err(ReloadError::Invalid("private invalid configuration details".into()))
+      }
+    }
+  });
+  let host = ControlHost::new(
+    (),
+    pool,
+    None,
+    RolloutPolicy {
+      initial_percent: 10,
+      stages: vec![tokn_router::routing::RolloutStage {
+        duration_seconds: 60,
+        traffic_percent: 50,
+      }],
+      completion_percent: 100,
+    },
+    None,
+    reloader,
+  )
+  .unwrap();
+  let (stop, shutdown) = watch::channel(false);
+  let server = tokio::spawn(host.serve(listener, shutdown));
+
+  assert_eq!(
+    reload(&path).await.unwrap(),
+    ReloadReport {
+      status: "reloaded",
+      generation: 8,
+      accounts: 3,
+    }
+  );
+  let error = reload(&path).await.unwrap_err();
+  assert_eq!(error.to_string(), "configuration reload failed. See frontend logs");
+  stop.send(true).unwrap();
+  server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reload_requires_a_running_frontend_that_advertises_support() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = control_socket_path(directory.path());
+  let missing = reload(&path).await.unwrap_err();
+  assert!(missing.to_string().contains("Start it with `tokn-gateway serve`"));
+
+  let listener = UnixListener::bind(&path).unwrap();
+  let server = tokio::spawn(async move {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = BufReader::new(stream);
+    assert!(matches!(
+      read_message::<ControlRequest>(&mut stream).await.unwrap(),
+      ControlRequest::Inspect
+    ));
+    write_message(
+      stream.get_mut(),
+      &ControlReply::Info {
+        info: serde_json::json!({"protocol_version": CONTROL_PROTOCOL_VERSION, "frontend_pid": 42, "args": {}}),
+      },
+    )
+    .await
+    .unwrap();
+  });
+
+  let unsupported = reload(&path).await.unwrap_err();
+  assert!(unsupported.to_string().contains("Upgrade and restart the frontend"));
+  server.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_reports_unknown_outcome_when_the_response_is_lost_or_unexpected() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = control_socket_path(directory.path());
+  let listener = UnixListener::bind(&path).unwrap();
+  let server = tokio::spawn(async move {
+    for reply in [None, Some(ControlReply::Registered)] {
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut stream = BufReader::new(stream);
+      assert!(matches!(
+        read_message::<ControlRequest>(&mut stream).await.unwrap(),
+        ControlRequest::Inspect
+      ));
+      write_message(
+        stream.get_mut(),
+        &ControlReply::Info {
+          info: serde_json::json!({
+            "protocol_version": CONTROL_PROTOCOL_VERSION,
+            "frontend_pid": 42,
+            "capabilities": [RELOAD_CAPABILITY],
+            "args": {}
+          }),
+        },
+      )
+      .await
+      .unwrap();
+      let (stream, _) = listener.accept().await.unwrap();
+      let mut stream = BufReader::new(stream);
+      assert!(matches!(
+        read_message::<ControlRequest>(&mut stream).await.unwrap(),
+        ControlRequest::Reload
+      ));
+      if let Some(reply) = reply {
+        write_message(stream.get_mut(), &reply).await.unwrap();
+      }
+    }
+  });
+
+  for _ in 0..2 {
+    let error = reload(&path).await.unwrap_err();
+    assert!(error.to_string().contains("The frontend may have applied the reload"));
+  }
+  server.await.unwrap();
+}
+
+#[tokio::test]
 async fn banner_status_reads_active_and_cancelled_experiments_over_control_socket() {
   let directory = tempfile::tempdir().unwrap();
   let path = directory.path().join("frontend.sock");

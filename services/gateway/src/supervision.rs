@@ -25,6 +25,15 @@ const LAUNCHER_GRACE: Duration = Duration::from_secs(40);
 /// Use a short path for macOS Unix sockets. Configuration identity is stable
 /// across binary versions, and explicit config paths keep test homes isolated.
 pub fn runtime_dir(config_path: &Path) -> Result<PathBuf> {
+  resolve_runtime_dir(config_path, true)
+}
+
+/// Locate an existing private runtime directory without creating it.
+pub fn existing_runtime_dir(config_path: &Path) -> Result<PathBuf> {
+  resolve_runtime_dir(config_path, false)
+}
+
+fn resolve_runtime_dir(config_path: &Path, create: bool) -> Result<PathBuf> {
   let config_path = std::fs::canonicalize(config_path)?;
   let mut hash = 0xcbf29ce484222325_u64;
   for byte in config_path.as_os_str().as_encoded_bytes() {
@@ -33,10 +42,12 @@ pub fn runtime_dir(config_path: &Path) -> Result<PathBuf> {
   // SAFETY: geteuid has no preconditions and does not modify process state.
   let uid = unsafe { libc::geteuid() };
   let path = PathBuf::from(format!("/tmp/tokn-gateway-{uid}-{hash:016x}"));
-  match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-    Ok(()) => {}
-    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-    Err(error) => return Err(error.into()),
+  if create {
+    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+      Ok(()) => {}
+      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+      Err(error) => return Err(error.into()),
+    }
   }
   let metadata = std::fs::symlink_metadata(&path)?;
   anyhow::ensure!(
