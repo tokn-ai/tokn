@@ -6,7 +6,6 @@ import {
   displayPath,
   formatTimestamp,
   numberField,
-  shortId,
   stringField,
 } from "./format";
 import type {
@@ -451,8 +450,10 @@ export class RequestDetailView extends LitElement {
           </section>
         `;
       }
-      return html`<section class="detail-state">
-        <p>Select a request to inspect its route, payloads, and responses.</p>
+      return html`<section class="detail-state idle-state">
+        <span class="detail-mark request-mark" aria-hidden="true"></span>
+        <strong>Select a request</strong>
+        <p>See its route, headers, and bodies.</p>
       </section>`;
     }
 
@@ -481,7 +482,6 @@ export class RequestDetailView extends LitElement {
             ← Requests
           </button>
           <div class="detail-title">
-            <p class="eyebrow">request · ${shortId(request_id)}</p>
             <h2><span>${method}</span> ${endpoint}</h2>
             <p class="muted" title=${request_id}>${request_id}</p>
           </div>

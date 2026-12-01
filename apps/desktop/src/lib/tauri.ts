@@ -7,6 +7,9 @@ import type {
   AccountEdit,
   LoginTicket,
   GatewayStatus,
+  GatewayConfiguration,
+  GatewayRuntime,
+  DailyActivity,
   RoutingDocument,
   AccountSummary,
   UsageSummary,
@@ -16,6 +19,9 @@ export const api = {
   setTheme: (theme: "light" | "dark" | null) =>
     getCurrentWindow().setTheme(theme),
   status: () => invoke<GatewayStatus>("gateway_status"),
+  gatewayConfiguration: () =>
+    invoke<GatewayConfiguration>("read_gateway_configuration"),
+  runtimeStatus: () => invoke<GatewayRuntime | null>("gateway_runtime_status"),
   start: () => invoke<void>("start_gateway"),
   stop: () => invoke<void>("stop_gateway"),
   reload: () => invoke<string>("reload_gateway"),
@@ -39,5 +45,6 @@ export const api = {
     invoke<void>("cancel_account_login", { login_id }),
   accounts: () => invoke<AccountSummary[]>("list_accounts"),
   usage: () => invoke<UsageSummary[]>("read_usage"),
+  dailyActivity: () => invoke<DailyActivity[]>("read_daily_activity"),
   inspect: <T>(query: InspectQuery) => invoke<T>("inspect_query", { query }),
 };

@@ -4,7 +4,6 @@ import {
   requestKey,
   requestOutcome,
   requestPath,
-  shortId,
 } from "./format";
 import type { RequestSummary, TimezoneMode } from "./types";
 import { classificationSourceLabel } from "./request-classification";
@@ -36,17 +35,12 @@ export class RequestList extends LitElement {
 
   render() {
     const requests = this.requests ?? [];
-    if (requests.length === 0) {
-      return html`<p class="empty">
-        No persisted requests match these filters.
-      </p>`;
-    }
     return html`
       <ul class="request-list" aria-label="Requests">
         ${requests.map((request) => {
           const outcome = requestOutcome(request);
           const selected = this.selected_key === requestKey(request);
-          const method = request.inbound_req_method ?? "REQUEST";
+          const method = request.inbound_req_method;
           const path = requestPath(request);
           return html`
             <li>
@@ -57,42 +51,32 @@ export class RequestList extends LitElement {
                 aria-current=${selected ? "true" : "false"}
                 @click=${() => this.selectRequest(request)}
               >
-                <span class="request-row-time"
-                  >${formatTimestamp(request.ts, this.timezone, true)}</span
+                <span class="request-route" title=${path}>
+                  ${method ? html`<strong>${method}</strong>` : nothing}
+                  <span>${path}</span>
+                </span>
+                <time
+                  class="row-time"
+                  datetime=${new Date(request.ts).toISOString()}
+                  title=${formatTimestamp(request.ts, this.timezone)}
+                  >${formatTimestamp(request.ts, this.timezone, true)}</time
                 >
-                <span class="status ${outcome.tone}" title=${outcome.title}
-                  >${outcome.label}</span
-                >
-                <span class="request-row-main">
-                  <span class="request-route"
-                    ><strong>${method}</strong><span>${path}</span></span
-                  >
-                  <span class="request-context">
-                    ${
-                      request.request_classification?.purpose === "compaction"
-                        ? html`<span
-                            class="request-classification-badge"
-                            title=${classificationSourceLabel(request.request_classification.source)}
-                            >Compaction</span
-                          >`
-                        : nothing
-                    }
-                    <span>${request.model ?? "unknown model"}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>${request.provider_id ?? "unknown provider"}</span>
+                <span class="row-context">
+                  <span class="status ${outcome.tone}" title=${outcome.title}>
+                    ${outcome.label}
                   </span>
-                  <span class="request-identifiers">
-                    <span title=${request.request_id}
-                      >req ${shortId(request.request_id)}</span
-                    >
-                    ${
-                      request.session_id
-                        ? html`<span title=${request.session_id}
-                            >session ${shortId(request.session_id)}</span
-                          >`
-                        : html`<span>no session</span>`
-                    }
-                  </span>
+                  ${
+                    request.request_classification?.purpose === "compaction"
+                      ? html`<span
+                          class="request-classification-badge"
+                          title=${classificationSourceLabel(request.request_classification.source)}
+                          >Compaction</span
+                        >`
+                      : nothing
+                  }
+                  ${request.model ? html`<span title=${request.model}>${request.model}</span>` : nothing}
+                  ${request.model && request.provider_id ? html`<span aria-hidden="true">·</span>` : nothing}
+                  ${request.provider_id ? html`<span title=${request.provider_id}>${request.provider_id}</span>` : nothing}
                 </span>
               </button>
             </li>

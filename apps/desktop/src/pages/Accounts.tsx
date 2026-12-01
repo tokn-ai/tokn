@@ -1,5 +1,12 @@
 import { useRef, useState } from "react";
-import { Plus, RefreshCw, Search } from "lucide-react";
+import {
+  ChevronDown,
+  LoaderCircle,
+  Plus,
+  RefreshCw,
+  Search,
+  UsersRound,
+} from "lucide-react";
 import { api } from "../lib/tauri";
 import { useResource } from "../lib/useResource";
 import type {
@@ -7,7 +14,7 @@ import type {
   AccountEdit,
   AccountSummary,
 } from "../lib/types";
-import { Empty, ErrorMessage, PageHeading } from "../components/Feedback";
+import { ErrorMessage, PageHeading } from "../components/Feedback";
 import { Modal } from "../components/Modal";
 import { AccountList } from "../components/accounts/AccountList";
 import { AddAccount } from "../components/accounts/AddAccount";
@@ -60,6 +67,9 @@ export function Accounts() {
       .map((item) => item.id),
   );
   const draft_count = draft_ids.size;
+  const loading = accounts.loading && !accounts.data;
+  const load_failed = Boolean(accounts.error && !accounts.data);
+  const empty = Boolean(accounts.data && !all_accounts.length);
 
   function updateDraft(id: string, draft: AccountDraft) {
     setDrafts((current) => new Map(current).set(id, draft));
@@ -108,7 +118,7 @@ export function Accounts() {
       refresh_failed = true;
     }
     const refresh_note = refresh_failed
-      ? " The account list could not refresh. Refresh the list to see the latest account details."
+      ? " Refresh the list to see the latest details."
       : "";
     setMessage(`Account ${action}.${refresh_note}`);
     try {
@@ -138,113 +148,140 @@ export function Accounts() {
 
   return (
     <div className="accounts-page" ref={directory} tabIndex={-1}>
-      <PageHeading
-        eyebrow="PROVIDER ACCESS"
-        title="Accounts"
-        description="Connect providers and choose which accounts your gateway uses."
-      >
+      <PageHeading title="Accounts">
         <div className="actions">
           <button
+            type="button"
+            className="accounts-refresh"
             disabled={accounts.loading || working}
             onClick={() => void accounts.refresh()}
+            aria-label="Refresh accounts"
+            title="Refresh accounts"
           >
-            <RefreshCw size={15} />
-            Refresh
+            <RefreshCw size={15} aria-hidden="true" />
           </button>
-          <button
-            className="primary"
-            disabled={working}
-            onClick={() => setAdding(true)}
-          >
-            <Plus size={16} />
-            Add account
-          </button>
+          {!empty && (
+            <button
+              type="button"
+              className="primary"
+              disabled={working}
+              onClick={() => setAdding(true)}
+            >
+              <Plus size={16} aria-hidden="true" />
+              Add account
+            </button>
+          )}
         </div>
       </PageHeading>
-      <ErrorMessage error={accounts.error} />
-      {message && (
+      {!load_failed && <ErrorMessage error={accounts.error} />}
+      {message && !account && (
         <div className="notice" role="status">
           {message}
         </div>
       )}
       {adding && (
-        <AddAccount onSaved={() => saved()} onClose={() => setAdding(false)} />
+        <AddAccount
+          return_focus={directory}
+          onSaved={() => saved()}
+          onClose={() => setAdding(false)}
+        />
       )}
-      <div className="accounts-toolbar">
-        <label className="accounts-search">
-          <Search size={16} aria-hidden="true" />
-          <input
-            aria-label="Search accounts"
-            type="search"
-            disabled={working}
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search accounts…"
-          />
-        </label>
-        <label className="accounts-provider-filter">
-          <span className="accounts-field-label">Provider</span>
-          <select
-            aria-label="Filter by provider"
-            disabled={working}
-            value={provider_filter}
-            onChange={(event) => setProviderFilter(event.target.value)}
-          >
-            <option value="">All providers</option>
-            {providers.map((provider) => (
-              <option key={provider}>{provider}</option>
-            ))}
-          </select>
-        </label>
-        <div
-          className="accounts-filter-group"
-          role="group"
-          aria-label="Filter by activation"
-        >
-          {(["", "active", "fallback", "disabled"] as const).map((filter) => (
-            <button
-              key={filter}
+      {all_accounts.length > 0 && (
+        <div className="accounts-toolbar">
+          <label className="accounts-search">
+            <Search size={16} aria-hidden="true" />
+            <input
+              aria-label="Search accounts"
+              type="search"
               disabled={working}
-              aria-pressed={activation_filter === filter}
-              onClick={() => setActivationFilter(filter)}
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Search accounts…"
+            />
+          </label>
+          {(providers.length > 1 || provider_filter) && (
+            <label className="accounts-filter">
+              <select
+                aria-label="Filter by provider"
+                disabled={working}
+                value={provider_filter}
+                onChange={(event) => setProviderFilter(event.target.value)}
+              >
+                <option value="">All providers</option>
+                {providers.map((provider) => (
+                  <option key={provider}>{provider}</option>
+                ))}
+              </select>
+              <ChevronDown size={14} aria-hidden="true" />
+            </label>
+          )}
+          <label className="accounts-filter">
+            <select
+              aria-label="Filter by routing status"
+              disabled={working}
+              value={activation_filter}
+              onChange={(event) =>
+                setActivationFilter(
+                  event.target.value as AccountActivation | "",
+                )
+              }
             >
-              {filter ? filter[0].toUpperCase() + filter.slice(1) : "All"}
-            </button>
-          ))}
+              <option value="">All statuses</option>
+              <option value="active">Active</option>
+              <option value="fallback">Fallback</option>
+              <option value="disabled">Disabled</option>
+            </select>
+            <ChevronDown size={14} aria-hidden="true" />
+          </label>
         </div>
-      </div>
+      )}
       {draft_count > 0 && (
         <p className="accounts-draft-note" role="status">
           <span className="accounts-draft-dot" />
-          {draft_count} {draft_count === 1 ? "account has" : "accounts have"}{" "}
-          unsaved edits. Drafts stay here when you close a panel or switch
-          pages.
+          {draft_count} unsaved {draft_count === 1 ? "draft" : "drafts"}
         </p>
       )}
-      {accounts.loading && !accounts.data ? (
-        <Empty>Loading accounts…</Empty>
-      ) : accounts.error && !accounts.data ? (
-        <Empty>Accounts could not be loaded. Refresh to try again.</Empty>
+      {loading ? (
+        <div className="accounts-empty" role="status">
+          <LoaderCircle
+            className="accounts-loading-icon"
+            size={21}
+            aria-hidden="true"
+          />
+          <span>Loading accounts…</span>
+        </div>
+      ) : load_failed ? (
+        <div className="accounts-empty accounts-load-error">
+          <h2>Couldn’t load accounts</h2>
+          <ErrorMessage error={accounts.error} />
+          <button type="button" onClick={() => void accounts.refresh()}>
+            <RefreshCw size={15} aria-hidden="true" />
+            Try again
+          </button>
+        </div>
       ) : !all_accounts.length ? (
         <div className="accounts-empty">
-          <div className="accounts-empty-symbol">+</div>
-          <h2>Connect your first provider</h2>
-          <p>Sign in or import a credential to start routing requests.</p>
+          <div className="accounts-empty-symbol">
+            <UsersRound size={24} strokeWidth={1.6} aria-hidden="true" />
+          </div>
+          <h2>No accounts yet</h2>
+          <p>Add a provider account to route requests through Tokn.</p>
           <button
+            type="button"
             className="primary"
             disabled={working}
             onClick={() => setAdding(true)}
           >
-            <Plus size={16} />
+            <Plus size={16} aria-hidden="true" />
             Add account
           </button>
         </div>
       ) : !visible.length ? (
         <div className="accounts-empty">
-          <Search size={25} />
+          <Search size={24} strokeWidth={1.6} aria-hidden="true" />
           <h2>No accounts match</h2>
           <p>Try another search or reset the filters.</p>
-          <button disabled={working} onClick={clearFilters}>
+          <button type="button" disabled={working} onClick={clearFilters}>
             Clear filters
           </button>
         </div>

@@ -22,7 +22,6 @@ export function ThemePicker() {
           onClick={() => setPreference(value)}
         >
           <Icon size={16} />
-          <span>{label}</span>
         </button>
       ))}
     </div>

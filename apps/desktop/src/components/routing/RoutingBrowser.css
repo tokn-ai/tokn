@@ -6,23 +6,22 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 17px;
+  gap: 12px;
+  margin-bottom: 12px;
 }
 
 .routing-browser-tabs {
   display: inline-flex;
-  gap: 3px;
+  gap: 2px;
   padding: 3px;
   border: 1px solid var(--ui-border);
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--ui-surface-raised);
 }
 
 .routing-browser-tabs button {
-  gap: 8px;
-  min-height: 31px;
-  padding: 5px 11px;
+  min-height: 28px;
+  padding: 4px 11px;
   border-color: transparent;
   border-radius: 6px;
   background: transparent;
@@ -35,12 +34,6 @@
   background: var(--ui-surface);
   color: var(--ui-text);
   box-shadow: 0 1px 2px var(--ui-shadow);
-}
-
-.routing-browser-tabs button > span {
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-  color: var(--ui-muted);
 }
 
 .routing-browser-legacy-heading {
@@ -64,7 +57,7 @@
 .routing-browser-search input {
   width: 100%;
   min-width: 0;
-  height: 37px;
+  height: 34px;
   padding: 0;
   border: 0;
   background: transparent;
@@ -80,25 +73,6 @@
   outline: none;
 }
 
-.routing-browser-description {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 13px;
-  color: var(--ui-muted);
-  font-size: 11px;
-}
-
-.routing-browser-description p {
-  margin: 0;
-}
-
-.routing-browser-description > span {
-  flex-shrink: 0;
-  font-size: 10px;
-}
-
 .routing-browser-directory {
   overflow: hidden;
   border: 1px solid var(--ui-border);
@@ -112,16 +86,17 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 0.9fr) minmax(0, 0.75fr) 16px;
   align-items: center;
-  gap: 18px;
-  padding-inline: 21px;
+  gap: 14px;
+  padding-inline: 16px;
 }
 
 .routing-browser-columns {
-  padding-block: 11px;
+  padding-block: 9px;
   border-bottom: 1px solid var(--ui-border);
   color: var(--ui-muted);
   background: var(--ui-surface-raised);
-  font-size: 10px;
+  font-size: 11px;
+  font-weight: 550;
 }
 
 .routing-browser-rows {
@@ -136,13 +111,13 @@
 
 .routing-browser-row {
   width: 100%;
-  min-height: 80px;
-  padding-block: 17px;
+  min-height: 59px;
+  padding-block: 10px;
   border: 0;
   border-radius: 0;
   background: transparent;
   text-align: left;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 400;
 }
 
@@ -159,7 +134,7 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 6px;
+  gap: 3px;
   overflow-wrap: anywhere;
 }
 
@@ -173,36 +148,36 @@
 .routing-browser-identity > span,
 .routing-browser-cell small {
   color: var(--ui-muted);
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.5;
 }
 
 .routing-browser-path code {
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .routing-browser-reference-count {
   color: var(--ui-muted);
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .routing-browser-directory-footer {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  padding: 11px 21px;
+  padding: 9px 16px;
   border-top: 1px solid var(--ui-border);
   color: var(--ui-muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .routing-browser-empty {
   display: flex;
-  min-height: 230px;
+  min-height: 196px;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  gap: 9px;
   padding: 28px 22px;
   color: var(--ui-muted);
   text-align: center;
@@ -210,8 +185,8 @@
 
 .routing-browser-empty h3 {
   color: var(--ui-text);
-  font-size: 14px;
-  font-weight: 550;
+  font-size: 15px;
+  font-weight: 600;
 }
 
 .routing-browser-empty p {
@@ -225,8 +200,8 @@
 }
 
 .app-modal.routing-browser-panel {
-  width: min(700px, calc(100vw - 48px));
-  height: min(700px, calc(100dvh - 48px));
+  width: min(660px, calc(100vw - 48px));
+  height: min(610px, calc(100dvh - 48px));
   max-height: calc(100dvh - 48px);
   padding: 0;
   overflow: hidden;
@@ -241,7 +216,7 @@
   flex: 0 0 auto;
   align-items: flex-start;
   margin: 0;
-  padding: 24px;
+  padding: 18px 22px 16px;
   border-bottom: 1px solid var(--ui-border);
 }
 
@@ -257,7 +232,7 @@
 .routing-browser-panel-body {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 12px 24px 24px;
+  padding: 9px 22px 20px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
@@ -272,8 +247,8 @@
   display: grid;
   grid-template-columns: minmax(110px, 0.65fr) minmax(0, 1.35fr);
   align-items: baseline;
-  gap: 18px;
-  padding: 12px 0;
+  gap: 14px;
+  padding: 10px 0;
   border-bottom: 1px solid var(--ui-border);
   font-size: 12px;
 }
@@ -356,9 +331,9 @@
   display: flex;
   flex: 0 0 auto;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 16px;
-  padding: 17px 24px;
+  padding: 11px 22px;
   border-top: 1px solid var(--ui-border);
 }
 
@@ -390,10 +365,6 @@
   }
   .routing-browser-search {
     flex: 1 1 200px;
-  }
-  .routing-browser-description {
-    flex-wrap: wrap;
-    gap: 4px;
   }
 }
 

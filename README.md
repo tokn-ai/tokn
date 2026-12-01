@@ -367,7 +367,7 @@ maintenance on older days can run alongside current request-history writes.
 
 ### Inspect request history
 
-Open **Inspect** in [Tokn Desktop](apps/desktop/README.md) to browse persisted
+Open **Activity** in [Tokn Desktop](apps/desktop/README.md) to browse persisted
 requests and sessions. The inspector is part of the desktop app; the former
 `tokn-gateway inspect` command and standalone web server have been removed.
 The viewer reads existing request-day databases, `sessions.db`, and `usage.db`

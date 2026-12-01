@@ -6,23 +6,9 @@
   container-type: inline-size;
 }
 
-.account-directory-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 19px 22px;
-  border-bottom: 1px solid var(--ui-border);
-}
-
-.account-directory-heading h2 {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -0.2px;
-}
-
-.account-directory-heading > span {
+.account-directory-footer {
+  padding: 9px 16px;
+  border-top: 1px solid var(--ui-border);
   color: var(--ui-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
@@ -31,53 +17,31 @@
 .account-directory-columns,
 .account-directory-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 118px minmax(135px, 0.56fr) 16px;
+  grid-template-columns: minmax(0, 1fr) 91px minmax(112px, 0.51fr) 16px;
   align-items: center;
-  gap: 20px;
-  padding-inline: 22px;
+  gap: 14px;
+  padding-inline: 16px;
 }
 
 .account-directory-columns {
-  padding-block: 11px;
+  padding-block: 9px;
   color: var(--ui-muted);
   font-size: 11px;
+  font-weight: 550;
 }
 
 .account-directory-group {
   border-top: 1px solid var(--ui-border);
 }
 
-.account-directory-group h3 {
-  display: flex;
-  align-items: center;
-  gap: 9px;
+.account-directory-group h2 {
   margin: 0;
-  padding: 10px 22px;
+  padding: 7px 16px;
+  overflow-wrap: anywhere;
   color: var(--ui-muted);
   background: var(--ui-surface-raised);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-}
-
-.account-directory-group h3 > span:first-child {
-  overflow-wrap: anywhere;
-  text-transform: uppercase;
-}
-
-.account-directory-group h3 > span:last-child {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  min-height: 17px;
-  padding-inline: 4px;
-  border: 1px solid var(--ui-border);
-  border-radius: 4px;
-  background: var(--ui-surface);
-  font-size: 9px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
   letter-spacing: 0;
 }
 
@@ -93,8 +57,8 @@
 
 .account-directory-row {
   width: 100%;
-  min-height: 79px;
-  padding-block: 16px;
+  min-height: 57px;
+  padding-block: 10px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -115,7 +79,7 @@
   display: flex;
   min-width: 0;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
 }
 
 .account-directory-name-line {
@@ -212,7 +176,7 @@
   color: var(--ui-muted);
 }
 
-@container (max-width: 560px) {
+@container (max-width: 405px) {
   .account-directory-columns,
   .account-directory-row {
     grid-template-columns: minmax(0, 1fr) 86px 16px;
@@ -257,10 +221,5 @@
   .account-directory-chevron {
     grid-column: 3;
     grid-row: 1 / 3;
-  }
-
-  .account-directory-heading,
-  .account-directory-group h3 {
-    padding-inline: 16px;
   }
 }

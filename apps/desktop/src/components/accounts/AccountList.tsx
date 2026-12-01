@@ -23,9 +23,9 @@ function credentialLabel(kind: string) {
 
 function credentialStatus(status: string) {
   if (status === "stored") return "Stored locally";
-  if (status === "expired") return "Expired locally";
-  if (status === "missing") return "Missing locally";
-  return `${status.replaceAll("_", " ")} locally`;
+  if (status === "expired") return "Expired";
+  if (status === "missing") return "Missing";
+  return status.replaceAll("_", " ");
 }
 
 export function AccountList({
@@ -45,14 +45,6 @@ export function AccountList({
 
   return (
     <section className="account-directory" aria-label="Provider accounts">
-      <header className="account-directory-heading">
-        <h2>Your accounts</h2>
-        <span>
-          {accounts.length === total_count
-            ? `${total_count} ${total_count === 1 ? "account" : "accounts"}`
-            : `${accounts.length} of ${total_count} accounts`}
-        </span>
-      </header>
       <div className="account-directory-columns" aria-hidden="true">
         <span>Account</span>
         <span>Routing</span>
@@ -65,10 +57,9 @@ export function AccountList({
           aria-labelledby={`${list_id}-provider-${index}`}
           key={provider}
         >
-          <h3 id={`${list_id}-provider-${index}`}>
-            <span>{provider || "Unknown provider"}</span>
-            <span>{group.length}</span>
-          </h3>
+          <h2 id={`${list_id}-provider-${index}`}>
+            {provider || "Unknown provider"}
+          </h2>
           <ul className="account-directory-rows">
             {group.map((account) => {
               const name = account.label || account.username || account.id;
@@ -77,9 +68,9 @@ export function AccountList({
                 account.username !== name &&
                 account.username !== account.id
                   ? `${account.username} · ${account.id}`
-                  : name === account.id
-                    ? "Account ID"
-                    : account.id;
+                  : name !== account.id
+                    ? account.id
+                    : "";
               const activation = account.enabled ? account.tier : "disabled";
               const credential_kind = credentialLabel(account.credential_kind);
               const credential_status = credentialStatus(
@@ -105,14 +96,14 @@ export function AccountList({
                           </span>
                         )}
                       </span>
-                      <span
-                        className="account-directory-account-id"
-                        title={
-                          identity === "Account ID" ? account.id : identity
-                        }
-                      >
-                        {identity}
-                      </span>
+                      {identity && (
+                        <span
+                          className="account-directory-account-id"
+                          title={identity}
+                        >
+                          {identity}
+                        </span>
+                      )}
                     </span>
                     <span className="account-directory-routing">
                       <span
@@ -144,6 +135,11 @@ export function AccountList({
           </ul>
         </section>
       ))}
+      <footer className="account-directory-footer" aria-live="polite">
+        {accounts.length === total_count
+          ? `${total_count} ${total_count === 1 ? "account" : "accounts"}`
+          : `${accounts.length} of ${total_count} accounts`}
+      </footer>
     </section>
   );
 }

@@ -1,6 +1,6 @@
 use crate::{
   config, data,
-  gateway::{self, Gateway, GatewayStatus},
+  gateway::{self, Gateway, GatewayRuntime, GatewayStatus},
 };
 
 pub(crate) async fn blocking<T: Send + 'static>(
@@ -34,9 +34,21 @@ pub async fn stop_gateway(state: tauri::State<'_, Gateway>) -> Result<(), String
 }
 #[tauri::command]
 pub async fn reload_gateway() -> Result<String, String> {
-  gateway::reload(blocking(config::address).await?)
+  let (executable, path) = blocking(|| Ok((gateway::executable()?, config::path()?))).await?;
+  gateway::reload(tokio::process::Command::new(executable), path)
     .await
     .map_err(|error| format!("{error:#}"))
+}
+#[tauri::command]
+pub async fn gateway_runtime_status() -> Result<Option<GatewayRuntime>, String> {
+  let (executable, path) = blocking(|| Ok((gateway::executable()?, config::path()?))).await?;
+  gateway::runtime_status(tokio::process::Command::new(executable), path)
+    .await
+    .map_err(|error| format!("{error:#}"))
+}
+#[tauri::command]
+pub async fn read_gateway_configuration() -> Result<config::GatewayConfiguration, String> {
+  blocking(config::gateway_configuration).await
 }
 #[tauri::command]
 pub async fn read_routing() -> Result<config::RoutingDocument, String> {
@@ -49,4 +61,8 @@ pub async fn save_routing(revision: String, routing_toml: String) -> Result<conf
 #[tauri::command]
 pub async fn read_usage() -> Result<Vec<data::UsageSummary>, String> {
   blocking(data::usage).await
+}
+#[tauri::command]
+pub async fn read_daily_activity() -> Result<Vec<tokn_viewer::DailyActivity>, String> {
+  blocking(data::daily_activity).await
 }

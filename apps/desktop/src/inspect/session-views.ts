@@ -186,6 +186,8 @@ export class SessionList extends LitElement {
         ${sessions.map((session) => {
           const selected = this.selected_session_id === session.session_id;
           const outcome = sessionOutcome(session);
+          const title =
+            session.model ?? session.endpoint ?? shortId(session.session_id);
           return html`
             <li>
               <button
@@ -195,30 +197,29 @@ export class SessionList extends LitElement {
                 aria-current=${selected ? "true" : "false"}
                 @click=${() => this.selectSession(session)}
               >
-                <time datetime=${new Date(session.last_ts).toISOString()}>
+                <strong class="session-row-title" title=${title}
+                  >${title}</strong
+                >
+                <time
+                  class="row-time"
+                  datetime=${new Date(session.last_ts).toISOString()}
+                  title=${formatTimestamp(session.last_ts, this.timezone)}
+                >
                   ${formatCompactTimestamp(session.last_ts, this.timezone)}
                 </time>
-                <span class="status ${outcome.tone}" title=${outcome.title}
-                  >${outcome.label}</span
-                >
-                <span class="session-row-main">
-                  <span class="session-row-title">
-                    <strong>${session.model ?? "Unknown model"}</strong>
-                    <span>${session.endpoint ?? "unknown endpoint"}</span>
+                <span class="row-context">
+                  <span class="status ${outcome.tone}" title=${outcome.title}>
+                    ${outcome.label}
                   </span>
-                  <span class="session-row-context">
-                    <span>${session.provider_id ?? "unknown provider"}</span>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      >${session.request_count.toLocaleString()}
-                      ${session.request_count === 1 ? "node" : "nodes"}</span
-                    >
+                  ${session.provider_id ? html`<span title=${session.provider_id}>${session.provider_id}</span><span aria-hidden="true">·</span>` : nothing}
+                  <span class="session-row-count">
+                    ${session.request_count.toLocaleString()}
+                    ${session.request_count === 1 ? "node" : "nodes"}
                   </span>
-                  <span class="session-row-id" title=${session.session_id}>
-                    session ${shortId(session.session_id)}
-                  </span>
+                  <span class="session-row-id" title=${session.session_id}
+                    >${shortId(session.session_id)}</span
+                  >
                 </span>
-                <span class="session-row-chevron" aria-hidden="true">›</span>
               </button>
             </li>
           `;
@@ -983,13 +984,10 @@ export class SessionDetailView extends LitElement {
         `;
       }
       return html`
-        <section class="detail-state session-empty-state">
-          <span class="session-empty-mark" aria-hidden="true">⌁</span>
-          <strong>Choose a session</strong>
-          <p>
-            Inspect its semantic nodes and the conversation captured in
-            <code>sessions.db</code>.
-          </p>
+        <section class="detail-state idle-state">
+          <span class="detail-mark session-mark" aria-hidden="true"></span>
+          <strong>Select a session</strong>
+          <p>Explore its request tree, messages, and token usage.</p>
         </section>
       `;
     }
@@ -1033,7 +1031,6 @@ export class SessionDetailView extends LitElement {
             ← Sessions
           </button>
           <div class="detail-title">
-            <p class="eyebrow">session · ${shortId(session.session_id)}</p>
             <h2>
               ${session_model}<span>
                 on ${session.provider_id ?? "unknown provider"}</span

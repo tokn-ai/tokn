@@ -129,12 +129,25 @@ async fn bundled_gateway_start_reload_stop() {
   let address = free_address().await;
   let config = write_config(dir.path(), address);
   let gateway = Gateway::default();
+  assert!(runtime_status(bundled_gateway(dir.path()), config.clone())
+    .await
+    .unwrap()
+    .is_none());
   gateway
     .start(bundled_gateway(dir.path()), config.clone(), address)
     .await
     .unwrap();
-  assert_eq!(gateway.status(address).await.unwrap().ownership, "managed");
+  let managed = gateway.status(address).await.unwrap();
+  assert_eq!(managed.ownership, "managed");
   let original_worker = worker_id(address).await;
+  let runtime = runtime_status(bundled_gateway(dir.path()), config.clone())
+    .await
+    .unwrap()
+    .expect("the frontend is listening");
+  assert_ne!(Some(runtime.frontend_pid), managed.pid);
+  assert_eq!(runtime.main_worker_id.as_deref(), Some(original_worker.as_str()));
+  assert_eq!(runtime.workers.len(), 1);
+  assert!(matches!(runtime.workers[0].state, WorkerState::Current));
   let document = crate::config::read_at(&config).unwrap();
   crate::config::save_at(
     &config,
@@ -148,7 +161,13 @@ async fn bundled_gateway_start_reload_stop() {
     client.get(&providers).send().await.unwrap().status(),
     reqwest::StatusCode::NOT_FOUND
   );
-  reload(address).await.unwrap();
+  let other = tempfile::tempdir().unwrap();
+  let other_config = write_config(other.path(), address);
+  assert!(reload(bundled_gateway(other.path()), other_config).await.is_err());
+  assert!(reload(bundled_gateway(dir.path()), config.clone())
+    .await
+    .unwrap()
+    .contains("generation"));
   let response = client.get(&providers).send().await.unwrap();
   assert_eq!(response.status(), reqwest::StatusCode::OK);
   let discovery: serde_json::Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
@@ -157,6 +176,10 @@ async fn bundled_gateway_start_reload_stop() {
   drop(client);
   gateway.stop().await.unwrap();
   assert_eq!(gateway.status(address).await.unwrap().ownership, "none");
+  assert!(runtime_status(bundled_gateway(dir.path()), config)
+    .await
+    .unwrap()
+    .is_none());
   tokio::net::TcpListener::bind(address)
     .await
     .expect("stop releases the API port");
@@ -180,11 +203,18 @@ async fn bundled_gateway_preserves_an_existing_frontend_and_worker() {
   let next = free_address().await;
   let config = write_config(dir.path(), next);
   let desktop = Gateway::default();
-  assert!(desktop.start(bundled_gateway(dir.path()), config, next).await.is_err());
+  let error = desktop
+    .start(bundled_gateway(dir.path()), config, next)
+    .await
+    .unwrap_err();
+  let message = format!("{error:#}");
+  assert!(
+    message.contains("frontend already owns this configuration"),
+    "{message}"
+  );
   desktop.stop().await.unwrap();
   assert_eq!(desktop.status(original).await.unwrap().ownership, "external");
   assert_eq!(worker_id(original).await, original_worker);
-  assert!(tokio::net::TcpListener::bind(next).await.is_ok());
   owner.stop().await.unwrap();
   assert!(tokio::net::TcpListener::bind(original).await.is_ok());
 }
@@ -271,8 +301,11 @@ async fn exercise_external_worker(candidate: bool) {
   .await
   .expect("external worker registration completed");
   if candidate {
-    let conflict = reload(address).await.unwrap_err().to_string();
-    assert!(conflict.contains("409 Conflict"), "{conflict}");
+    let conflict = reload(bundled_gateway(home.path()), config.clone())
+      .await
+      .unwrap_err()
+      .to_string();
+    assert!(conflict.contains("one current worker and no rollout"), "{conflict}");
   }
   desktop.stop().await.unwrap();
   assert_eq!(desktop.status(address).await.unwrap().ownership, "external");
@@ -288,10 +321,16 @@ async fn exercise_external_worker(candidate: bool) {
 
   // The external worker accepts a compatible reload and reports a restart-only
   // edit as a conflict. Both outcomes must reach the user initiating Apply.
-  assert!(reload(address).await.unwrap().contains("generation"));
+  assert!(reload(bundled_gateway(home.path()), config.clone())
+    .await
+    .unwrap()
+    .contains("generation"));
   write_config(home.path(), free_address().await);
-  let conflict = reload(address).await.unwrap_err().to_string();
-  assert!(conflict.contains("409 Conflict"), "{conflict}");
+  let conflict = reload(bundled_gateway(home.path()), config)
+    .await
+    .unwrap_err()
+    .to_string();
+  assert!(conflict.contains("reload requires restart"), "{conflict}");
   assert!(healthy(address).await);
   drop(frontend);
   tokio::time::timeout(Duration::from_secs(10), external.wait())
@@ -299,20 +338,6 @@ async fn exercise_external_worker(candidate: bool) {
     .unwrap()
     .unwrap();
   wait_port_released(address).await;
-}
-
-#[test]
-fn requires_a_reload_confirmation_with_a_positive_generation() {
-  for body in [
-    "ok",
-    r#"{"status":"reloaded"}"#,
-    r#"{"status":"reloaded","generation":0}"#,
-    r#"{"status":"pending","generation":2}"#,
-  ] {
-    assert!(confirmed_reload(body).is_err(), "{body}");
-  }
-  let result = confirmed_reload(r#"{"status":"reloaded","generation":2,"accounts":3}"#).unwrap();
-  assert!(result.contains("generation 2"));
 }
 
 #[tokio::test]
