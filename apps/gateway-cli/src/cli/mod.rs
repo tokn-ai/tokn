@@ -60,6 +60,10 @@ pub enum Cmd {
   /// Reload the running gateway configuration
   #[cfg(unix)]
   Reload,
+  /// Print the current frontend and workers for Tokn Desktop.
+  #[cfg(unix)]
+  #[command(hide = true)]
+  RuntimeStatus,
   /// Run fixed public listeners and accept workers from any gateway version.
   #[cfg(unix)]
   Frontend(serve::ServeArgs),
@@ -101,9 +105,15 @@ impl Cli {
       return history::run(cfg_path, command).map_err(Error::from);
     }
     #[cfg(unix)]
-    if matches!(&self.cmd, Cmd::Reload) {
+    match &self.cmd {
       // Only the running frontend needs to read and validate the edited configuration.
-      return lifecycle::reload(cfg_path.as_deref()).await.map_err(Error::from);
+      Cmd::Reload => return lifecycle::reload(cfg_path.as_deref()).await.map_err(Error::from),
+      Cmd::RuntimeStatus => {
+        return lifecycle::runtime_status(cfg_path.as_deref())
+          .await
+          .map_err(Error::from)
+      }
+      _ => {}
     }
     if matches!(&self.cmd, Cmd::Config(args) if args.requires_pristine_startup()) {
       let Cmd::Config(args) = self.cmd else {
@@ -133,7 +143,7 @@ impl Cli {
       Cmd::Headers(a) => headers::run(cfg_path, a).await,
       Cmd::Serve(args) => serve_gateway(cfg_path, args).await,
       #[cfg(unix)]
-      Cmd::Reload => unreachable!("reload is dispatched before configuration startup"),
+      Cmd::Reload | Cmd::RuntimeStatus => unreachable!("runtime control is dispatched before configuration startup"),
       #[cfg(unix)]
       Cmd::Frontend(a) => lifecycle::frontend(cfg_path, a).await,
       #[cfg(unix)]

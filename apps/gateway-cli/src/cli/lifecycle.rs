@@ -44,6 +44,13 @@ pub async fn reload(config: Option<&Path>) -> Result<()> {
   Ok(())
 }
 
+pub async fn runtime_status(config: Option<&Path>) -> Result<()> {
+  let path = config.map_or_else(tokn_config::paths::config_path, |path| Ok(path.to_path_buf()))?;
+  let status = tokn_gateway::control::runtime_status(&path).await?;
+  println!("{}", serde_json::to_string(&status)?);
+  Ok(())
+}
+
 pub async fn frontend(config: Option<PathBuf>, args: ServeArgs) -> Result<()> {
   let shutdown = ShutdownSignal::new()?;
   anyhow::ensure!(args.worker_socket.is_none(), "frontend does not accept --worker-socket");

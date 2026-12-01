@@ -27,7 +27,7 @@ pub use sessions::{
 };
 pub use tokn_persistence::usage::{RowSummary as UsageSummary, SummaryError as UsageSummaryError};
 pub use tokn_persistence::DbPaths;
-pub use usage::{get_session_usage, usage_summary, SessionRequestUsage, SessionUsage};
+pub use usage::{daily_activity, get_session_usage, usage_summary, DailyActivity, SessionRequestUsage, SessionUsage};
 
 #[derive(Debug, snafu::Snafu)]
 pub enum Error {

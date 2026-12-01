@@ -1,7 +1,9 @@
 use rusqlite::params;
+use time::{Date, Month};
+use tokn_persistence::usage::UsageDb;
 
 use super::support::tempdir;
-use crate::get_session_usage;
+use crate::{daily_activity, get_session_usage, usage::daily_activity_at};
 
 #[test]
 fn reporting_empty_usage_keeps_storage_unmodified() {
@@ -14,7 +16,60 @@ fn reporting_empty_usage_keeps_storage_unmodified() {
   );
   assert!(!db.parent().unwrap().exists());
 }
-use tokn_persistence::usage::UsageDb;
+
+#[test]
+fn daily_activity_counts_complete_utc_date_buckets() {
+  const DAY_MS: i64 = 86_400_000;
+  let dir = tempdir();
+  let usage_db = dir.join("usage.db");
+  drop(UsageDb::open(&usage_db).unwrap());
+  let conn = rusqlite::Connection::open(&usage_db).unwrap();
+  let today = Date::from_calendar_date(2024, Month::March, 1)
+    .unwrap()
+    .midnight()
+    .assume_utc()
+    .unix_timestamp()
+    * 1_000;
+  let first_day = today - 364 * DAY_MS;
+  for ts in [
+    first_day - 1,
+    first_day,
+    first_day + DAY_MS - 1,
+    today - DAY_MS,
+    today - 1,
+    today,
+    today + DAY_MS - 1,
+    today + DAY_MS,
+  ] {
+    conn
+      .execute("INSERT INTO requests (ts, model) VALUES (?1, 'test-model')", [ts])
+      .unwrap();
+  }
+  drop(conn);
+
+  let activity = daily_activity_at(&usage_db, today + 12 * 60 * 60 * 1_000).unwrap();
+  assert_eq!(activity.len(), 365);
+  assert_eq!(activity[0].day, "2023-03-03");
+  assert_eq!(activity[0].requests, 2);
+  assert_eq!(activity[1].day, "2023-03-04");
+  assert_eq!(activity[1].requests, 0);
+  assert_eq!(activity[363].day, "2024-02-29");
+  assert_eq!(activity[363].requests, 2);
+  assert_eq!(activity[364].day, "2024-03-01");
+  assert_eq!(activity[364].requests, 2);
+  assert_eq!(activity.iter().map(|day| day.requests).sum::<u64>(), 6);
+}
+
+#[test]
+fn daily_activity_distinguishes_missing_and_unreadable_usage_storage() {
+  let dir = tempdir();
+  let usage_db = dir.join("usage.db");
+  assert!(daily_activity(&usage_db).unwrap().is_empty());
+  assert!(!usage_db.exists());
+
+  std::fs::write(&usage_db, "invalid database").unwrap();
+  assert!(daily_activity(&usage_db).is_err());
+}
 
 #[test]
 fn missing_usage_database_has_no_session_usage_and_is_not_created() {

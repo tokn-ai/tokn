@@ -1,6 +1,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
+use tokn_core::util::now_unix_ms;
 
 use super::database::open_readonly;
 use super::schema::read_schema_version;
@@ -17,6 +18,51 @@ pub fn usage_summary(
     return Ok(Vec::new());
   }
   tokn_persistence::UsageDb::open_readonly(path)?.summary_for_window(window, account, provider)
+}
+
+const ACTIVITY_DAYS: i64 = 365;
+const MILLIS_PER_DAY: i64 = 24 * 60 * 60 * 1_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DailyActivity {
+  pub day: String,
+  pub requests: u64,
+}
+
+/// Count recorded model requests for the last 365 UTC dates, including today.
+/// A missing usage database returns an empty list. An existing database returns
+/// dates in chronological order, including days with zero recorded requests.
+pub fn daily_activity(usage_db: &Path) -> Result<Vec<DailyActivity>> {
+  daily_activity_at(usage_db, now_unix_ms())
+}
+
+pub(super) fn daily_activity_at(usage_db: &Path, now_ts: i64) -> Result<Vec<DailyActivity>> {
+  let Some(conn) = open_readonly(usage_db)? else {
+    return Ok(Vec::new());
+  };
+  let today = now_ts.div_euclid(MILLIS_PER_DAY) * MILLIS_PER_DAY;
+  let first_day = today - (ACTIVITY_DAYS - 1) * MILLIS_PER_DAY;
+  // Use a timestamp-index range count per day to avoid grouping request rows.
+  let mut statement = conn.prepare(
+    "WITH RECURSIVE days(start_ts) AS (
+       SELECT ?1
+       UNION ALL
+       SELECT start_ts + ?3 FROM days WHERE start_ts < ?2
+     )
+     SELECT date(start_ts / 1000, 'unixepoch'), (
+       SELECT COUNT(*) FROM requests
+       WHERE ts >= days.start_ts AND ts < days.start_ts + ?3
+     )
+     FROM days
+     ORDER BY start_ts",
+  )?;
+  let rows = statement.query_map(params![first_day, today, MILLIS_PER_DAY], |row| {
+    Ok(DailyActivity {
+      day: row.get(0)?,
+      requests: row.get::<_, i64>(1)? as u64,
+    })
+  })?;
+  Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 const SESSION_ID_SCHEMA_VERSION: u32 = 2;
