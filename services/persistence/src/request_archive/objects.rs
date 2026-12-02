@@ -13,7 +13,7 @@ const COPY: u8 = 0;
 const LITERAL: u8 = 1;
 
 pub(super) const MAX_OBJECTS: usize = 1_000_000;
-pub(super) const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OPERATIONS: usize = 1_000_000;
 const MAX_ANCHORS: usize = 262_144;
 const ANCHOR_BYTES: usize = 16;
@@ -413,6 +413,10 @@ fn write_delta(out: &mut impl Write, base: usize, target: &[u8], edits: &[Edit])
   out.write_all(&[DELTA])?;
   write_uint(out, base)?;
   write_uint(out, target.len())?;
+  write_edits(out, target, edits)
+}
+
+fn write_edits(out: &mut impl Write, target: &[u8], edits: &[Edit]) -> Result<()> {
   write_uint(out, edits.len())?;
   for edit in edits {
     match *edit {
@@ -429,6 +433,40 @@ fn write_delta(out: &mut impl Write, base: usize, target: &[u8], edits: &[Edit])
     }
   }
   Ok(())
+}
+
+/// SQLite stores the base digest and target length in the row. Its payload is
+/// exactly the operation count and copy/literal instructions used by the pack.
+pub(crate) fn encode_body_delta(base: &[u8], target: &[u8]) -> io::Result<Option<Vec<u8>>> {
+  if base.len() < ANCHOR_BYTES || base.len().max(target.len()) > MAX_BODY_BYTES {
+    return Ok(None);
+  }
+  // body_delta_limit budgets a 5-byte full header and select_delta charges a
+  // 9-byte delta prefix. Replace both with the cost of a 32-byte SQLite base.
+  let Some(limit) = body_delta_limit(target.len()).and_then(|n| n.checked_sub(5 + 32 - 9)) else {
+    return Ok(None);
+  };
+  if delta_wire_lower_bound(base.len(), target.len()) > limit {
+    return Ok(None);
+  }
+  let Some((edits, wire_len)) = select_delta(&base_anchors(base), base, target, limit, limit) else {
+    return Ok(None);
+  };
+  let mut payload = Vec::with_capacity(wire_len - 9);
+  write_edits(&mut payload, target, &edits).map_err(super::codec_error)?;
+  Ok(Some(payload))
+}
+
+pub(crate) fn apply_body_delta(base: &[u8], mut payload: &[u8], size: usize) -> io::Result<Vec<u8>> {
+  if size > MAX_BODY_BYTES || base.len() > MAX_BODY_BYTES {
+    return Err(super::invalid_data("live body delta exceeds size limit"));
+  }
+  let mut bytes = vec![0; size];
+  materialize_delta(&mut payload, base, &mut bytes).map_err(super::codec_error)?;
+  if !payload.is_empty() {
+    return Err(super::invalid_data("trailing bytes in live body delta"));
+  }
+  Ok(bytes)
 }
 
 fn verify_delta(input: &mut impl Read, base: &[u8], expected: &[u8], buffer: &mut [u8]) -> Result<()> {

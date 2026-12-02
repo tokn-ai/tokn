@@ -10,9 +10,12 @@
 //! [`RequestsDb`] stays the low-level day-rotated connection cache and
 //! `request_id → day` index used to route updates to the correct file.
 
-use super::{composite_request_id, RequestsDb};
+use super::{bodies, composite_request_id, RequestsDb};
+use crate::request_archive::{
+  FIELDS, INBOUND_REQUEST_SLOT, INBOUND_RESPONSE_SLOT, OUTBOUND_REQUEST_SLOT, OUTBOUND_RESPONSE_SLOT,
+};
 use crate::{headers_json, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 use tokn_core::event::{Event, EventHandler};
@@ -61,7 +64,7 @@ pub struct InboundConnectionUpdate<'a> {
 
 struct RecordWriter<'a> {
   id: &'a str,
-  conn: &'a Connection,
+  conn: &'a mut Connection,
   options: RequestPersistenceOptions,
 }
 
@@ -117,9 +120,8 @@ impl EventHandler for RequestEventHandler {
           let body_bytes = s
             .body
             .as_ref()
-            .map(|v| bytes::Bytes::from(serde_json::to_vec(v.as_ref()).unwrap_or_default()))
-            .unwrap_or_default();
-          self.on_convert_response(request_id, attempt, s.status, &s.headers, &body_bytes)
+            .map(|v| bytes::Bytes::from(serde_json::to_vec(v.as_ref()).unwrap_or_default()));
+          self.write_converted_response(request_id, attempt, s.status, &s.headers, body_bytes.as_ref())
         }
         StageEvent::Error { stage, message, .. } => self.on_error(request_id, attempt, *stage, message.as_str()),
         StageEvent::Completed { .. } => self.on_completed(request_id, attempt, r2.ts),
@@ -273,6 +275,10 @@ impl RequestEventHandler {
       params![id],
     )?;
     let headers = headers_json(&rejection.headers);
+    if bodies::has_body_store(&transaction)? {
+      bodies::write(&transaction, &id, INBOUND_REQUEST_SLOT, None, None)?;
+      bodies::write(&transaction, &id, INBOUND_RESPONSE_SLOT, None, None)?;
+    }
     transaction.execute(
       "INSERT INTO request_downstream (
          request_id, inbound_req_method, inbound_req_url, inbound_req_headers,
@@ -367,7 +373,8 @@ impl RequestEventHandler {
       tracing::warn!(request_id = %id, "requests Extract without prior Started");
       return Ok(());
     };
-    conn.execute(
+    let tx = conn.transaction()?;
+    tx.execute(
       "INSERT INTO request_metadata (request_id, model, session_id)
        VALUES (?1, ?2, ?3)
        ON CONFLICT(request_id) DO UPDATE SET
@@ -375,15 +382,17 @@ impl RequestEventHandler {
          session_id = COALESCE(excluded.session_id, request_metadata.session_id)",
       params![id, model, session_id],
     )?;
-    patch_params_json(conn, &id, params_patch(initiator, stream, request_classification))?;
-    conn.execute(
+    patch_params_json(&tx, &id, params_patch(initiator, stream, request_classification))?;
+    let inline = write_body(&tx, &id, INBOUND_REQUEST_SLOT, Some(&hdr_json), persisted_body)?;
+    tx.execute(
       "INSERT INTO request_downstream (request_id, inbound_req_headers, inbound_req_body)
        VALUES (?1, ?2, ?3)
        ON CONFLICT(request_id) DO UPDATE SET
          inbound_req_headers = excluded.inbound_req_headers,
          inbound_req_body = excluded.inbound_req_body",
-      params![id, hdr_json.as_ref(), persisted_body],
+      params![id, hdr_json.as_ref(), inline],
     )?;
+    tx.commit()?;
     Ok(())
   }
 
@@ -423,13 +432,16 @@ impl RequestEventHandler {
       tracing::warn!(request_id = %id, "requests BuildHeaders without prior Started");
       return Ok(());
     };
-    conn.execute(
+    let tx = conn.transaction()?;
+    normalize_pending_body(&tx, &id, OUTBOUND_REQUEST_SLOT, outbound_req_headers, &hdr_json)?;
+    tx.execute(
       "INSERT INTO request_upstream (request_id, outbound_req_headers)
        VALUES (?1, ?2)
        ON CONFLICT(request_id) DO UPDATE SET
          outbound_req_headers = excluded.outbound_req_headers",
       params![id, hdr_json.as_ref()],
     )?;
+    tx.commit()?;
     Ok(())
   }
 
@@ -440,13 +452,16 @@ impl RequestEventHandler {
       tracing::warn!(request_id = %id, "requests ConvertRequest without prior Started");
       return Ok(());
     };
-    conn.execute(
+    let tx = conn.transaction()?;
+    let inline = write_body(&tx, &id, OUTBOUND_REQUEST_SLOT, None, persisted_body)?;
+    tx.execute(
       "INSERT INTO request_upstream (request_id, outbound_req_body)
        VALUES (?1, ?2)
        ON CONFLICT(request_id) DO UPDATE SET
          outbound_req_body = excluded.outbound_req_body",
-      params![id, persisted_body],
+      params![id, inline],
     )?;
+    tx.commit()?;
     Ok(())
   }
 
@@ -473,26 +488,59 @@ impl RequestEventHandler {
     inbound_resp_headers: &tokn_headers::HeaderMap,
     inbound_resp_body: &bytes::Bytes,
   ) -> Result<()> {
+    self.write_converted_response(
+      request_id,
+      attempt,
+      status,
+      inbound_resp_headers,
+      Some(inbound_resp_body),
+    )
+  }
+
+  fn write_converted_response(
+    &mut self,
+    request_id: &str,
+    attempt: u32,
+    status: u16,
+    inbound_resp_headers: &tokn_headers::HeaderMap,
+    inbound_resp_body: Option<&bytes::Bytes>,
+  ) -> Result<()> {
     let id = composite_request_id(request_id, attempt);
     let hdr_json = headers_json(inbound_resp_headers);
-    let persisted_body = persisted_body(self.options, inbound_resp_body);
     let Some((_lock, conn)) = self.db.locked_conn_for_request(&id)? else {
       tracing::warn!(request_id = %id, "requests ConvertResponse without prior Started");
       return Ok(());
     };
-    conn.execute(
+    let tx = conn.transaction()?;
+    let inline = match inbound_resp_body {
+      Some(body) => write_body(
+        &tx,
+        &id,
+        INBOUND_RESPONSE_SLOT,
+        Some(&hdr_json),
+        persisted_body(self.options, body),
+      )?,
+      None => {
+        // Streaming and opaque responses report headers separately from their
+        // captured body. Preserve an earlier transport record if it arrived first.
+        normalize_pending_body(&tx, &id, INBOUND_RESPONSE_SLOT, inbound_resp_headers, &hdr_json)?;
+        None
+      }
+    };
+    tx.execute(
       "INSERT INTO request_downstream (request_id, inbound_resp_status, inbound_resp_headers, inbound_resp_body)
        VALUES (?1, ?2, ?3, ?4)
        ON CONFLICT(request_id) DO UPDATE SET
          inbound_resp_status = excluded.inbound_resp_status,
          inbound_resp_headers = excluded.inbound_resp_headers,
-         inbound_resp_body = excluded.inbound_resp_body",
-      params![id, status as i64, hdr_json.as_ref(), persisted_body],
+         inbound_resp_body = CASE WHEN ?5 THEN excluded.inbound_resp_body ELSE request_downstream.inbound_resp_body END",
+      params![id, status as i64, hdr_json.as_ref(), inline, inbound_resp_body.is_some()],
     )?;
-    conn.execute(
+    tx.execute(
       "UPDATE request_connection SET status = ?2 WHERE request_id = ?1",
       params![id, status as i64],
     )?;
+    tx.commit()?;
     Ok(())
   }
 
@@ -593,7 +641,7 @@ impl RequestEventHandler {
 }
 
 impl RecordWriter<'_> {
-  fn inbound_connection(&self, update: InboundConnectionUpdate<'_>) -> Result<()> {
+  fn inbound_connection(self, update: InboundConnectionUpdate<'_>) -> Result<()> {
     let id = self.id;
     let conn = self.conn;
     let mut ctx = Map::new();
@@ -624,18 +672,14 @@ impl RecordWriter<'_> {
     Ok(())
   }
 
-  fn upstream_req(
-    &self,
-    method: &str,
-    url: &str,
-    headers: &tokn_headers::HeaderMap,
-    body: &bytes::Bytes,
-  ) -> Result<()> {
+  fn upstream_req(self, method: &str, url: &str, headers: &tokn_headers::HeaderMap, body: &bytes::Bytes) -> Result<()> {
     let id = self.id;
     let conn = self.conn;
     let hdr_json = headers_json(headers);
     let persisted_body = persisted_body(self.options, body);
-    conn.execute(
+    let tx = conn.transaction()?;
+    let inline = write_body(&tx, id, OUTBOUND_REQUEST_SLOT, Some(&hdr_json), persisted_body)?;
+    tx.execute(
       "INSERT INTO request_upstream (
          request_id,
          outbound_req_method,
@@ -649,16 +693,19 @@ impl RecordWriter<'_> {
          outbound_req_url = excluded.outbound_req_url,
          outbound_req_headers = excluded.outbound_req_headers,
          outbound_req_body = excluded.outbound_req_body",
-      params![id, method, url, hdr_json.as_ref(), persisted_body],
+      params![id, method, url, hdr_json.as_ref(), inline],
     )?;
+    tx.commit()?;
     Ok(())
   }
 
-  fn upstream_resp(&self, latency_header_ms: i64, status: u16, headers: &tokn_headers::HeaderMap) -> Result<()> {
+  fn upstream_resp(self, latency_header_ms: i64, status: u16, headers: &tokn_headers::HeaderMap) -> Result<()> {
     let id = self.id;
     let conn = self.conn;
     let hdr_json = headers_json(headers);
-    conn.execute(
+    let tx = conn.transaction()?;
+    normalize_pending_body(&tx, id, OUTBOUND_RESPONSE_SLOT, headers, &hdr_json)?;
+    tx.execute(
       "INSERT INTO request_upstream (request_id, outbound_resp_status, outbound_resp_headers)
        VALUES (?1, ?2, ?3)
        ON CONFLICT(request_id) DO UPDATE SET
@@ -666,39 +713,46 @@ impl RecordWriter<'_> {
          outbound_resp_headers = excluded.outbound_resp_headers",
       params![id, status as i64, hdr_json.as_ref()],
     )?;
-    patch_ctx_json(conn, id, one_i64("latency_header_ms", latency_header_ms))?;
+    patch_ctx_json(&tx, id, one_i64("latency_header_ms", latency_header_ms))?;
+    tx.commit()?;
     Ok(())
   }
 
-  fn upstream_body(&self, body: &bytes::Bytes) -> Result<()> {
+  fn upstream_body(self, body: &bytes::Bytes) -> Result<()> {
     let id = self.id;
     let conn = self.conn;
     let persisted_body = persisted_body(self.options, body);
-    conn.execute(
+    let tx = conn.transaction()?;
+    let inline = write_body(&tx, id, OUTBOUND_RESPONSE_SLOT, None, persisted_body)?;
+    tx.execute(
       "INSERT INTO request_upstream (request_id, outbound_resp_body)
        VALUES (?1, ?2)
        ON CONFLICT(request_id) DO UPDATE SET
          outbound_resp_body = excluded.outbound_resp_body",
-      params![id, persisted_body],
+      params![id, inline],
     )?;
+    tx.commit()?;
     Ok(())
   }
 
-  fn converted_body(&self, body: &bytes::Bytes) -> Result<()> {
+  fn converted_body(self, body: &bytes::Bytes) -> Result<()> {
     let id = self.id;
     let conn = self.conn;
     let persisted_body = persisted_body(self.options, body);
-    conn.execute(
+    let tx = conn.transaction()?;
+    let inline = write_body(&tx, id, INBOUND_RESPONSE_SLOT, None, persisted_body)?;
+    tx.execute(
       "INSERT INTO request_downstream (request_id, inbound_resp_body)
        VALUES (?1, ?2)
        ON CONFLICT(request_id) DO UPDATE SET
          inbound_resp_body = excluded.inbound_resp_body",
-      params![id, persisted_body],
+      params![id, inline],
     )?;
+    tx.commit()?;
     Ok(())
   }
 
-  fn usage(&self, usage: &tokn_core::db::Usage) -> Result<()> {
+  fn usage(self, usage: &tokn_core::db::Usage) -> Result<()> {
     let id = self.id;
     let conn = self.conn;
     let usage_json = usage_json(usage);
@@ -711,6 +765,64 @@ impl RecordWriter<'_> {
     )?;
     Ok(())
   }
+}
+
+/// Header-only events can supply or correct the encoding after a body arrived.
+/// An undecoded capture still has its original bytes, so try the updated headers.
+fn normalize_pending_body(
+  tx: &Transaction<'_>,
+  id: &str,
+  slot: u8,
+  headers: &tokn_headers::HeaderMap,
+  hdr_json: &[u8],
+) -> Result<()> {
+  if headers.contains_key("content-encoding") && bodies::has_body_store(tx)? {
+    let (table, _, column) = FIELDS[usize::from(slot)];
+    let query = format!(
+      "SELECT body_hash FROM {table} JOIN request_bodies USING(request_id)
+       WHERE request_id = ?1 AND slot = ?2 AND flags = 0 AND CAST({column} AS BLOB) IS NOT ?3"
+    );
+    let raw_hash: Option<[u8; 32]> = tx
+      .prepare_cached(&query)?
+      .query_row((id, slot, hdr_json), |row| row.get(0))
+      .optional()?;
+    if let Some(raw_hash) = raw_hash {
+      let wire = bodies::read_object(tx, &raw_hash)?;
+      bodies::write(tx, id, slot, Some(hdr_json), Some(&wire))?;
+    }
+  }
+  Ok(())
+}
+
+/// Store the body and its capture flags together, returning the value to bind to
+/// the inline column. Days opened under the older schema still use that column.
+fn write_body<'a>(
+  tx: &Transaction<'_>,
+  id: &str,
+  slot: u8,
+  headers: Option<&[u8]>,
+  body: Option<&'a [u8]>,
+) -> Result<Option<&'a [u8]>> {
+  if !bodies::has_body_store(tx)? {
+    return Ok(body);
+  }
+  // Body-only events follow the event that saved their headers. Read those
+  // headers in the same transaction as the replacement of the slot reference.
+  let saved_headers: Option<Vec<u8>>;
+  let headers = if headers.is_none() && body.is_some() {
+    let (table, _, column) = FIELDS[usize::from(slot)];
+    let query = format!("SELECT CAST({column} AS BLOB) FROM {table} WHERE request_id = ?1");
+    saved_headers = tx
+      .prepare_cached(&query)?
+      .query_row([id], |row| row.get(0))
+      .optional()?
+      .flatten();
+    saved_headers.as_deref()
+  } else {
+    headers
+  };
+  bodies::write(tx, id, slot, headers, body)?;
+  Ok(None)
 }
 
 fn persisted_body(options: RequestPersistenceOptions, body: &bytes::Bytes) -> Option<&[u8]> {
@@ -833,17 +945,18 @@ mod tests {
 
     assert!(!dir.path().join("2026-05-02.db").exists());
     let db = Connection::open(dir.path().join("2026-05-01.db")).unwrap();
-    let actual: (i64, String, Vec<u8>, i64) = db
+    let actual: (i64, String, i64) = db
       .query_row(
-        "SELECT ts, endpoint, outbound_resp_body, json_extract(ctx_json, '$.latency_ms')
+        "SELECT ts, endpoint, json_extract(ctx_json, '$.latency_ms')
          FROM requests WHERE request_id = 'request'",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
       )
       .unwrap();
+    assert_eq!(actual, (before_midnight, "/example".to_owned(), 50));
     assert_eq!(
-      actual,
-      (before_midnight, "/example".to_owned(), b"response".to_vec(), 50)
+      bodies::read(&db, "request", OUTBOUND_RESPONSE_SLOT).unwrap(),
+      Some((b"response".to_vec(), 0))
     );
   }
 

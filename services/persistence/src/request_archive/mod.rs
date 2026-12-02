@@ -10,6 +10,9 @@ use objects::InputBody;
 use std::collections::HashMap;
 use std::io;
 
+pub(crate) use capture::decode as decode_body;
+pub(crate) use objects::{apply_body_delta, encode_body_delta, MAX_BODY_BYTES};
+
 pub const INBOUND_REQUEST_SLOT: u8 = 0;
 pub const OUTBOUND_REQUEST_SLOT: u8 = 1;
 pub const OUTBOUND_RESPONSE_SLOT: u8 = 2;
@@ -26,6 +29,14 @@ pub(super) const FIELDS: [(&str, &str, &str); 4] = [
 pub(super) const MAX_DEPTH: usize = 64;
 pub(super) const MAX_REQUEST_ID_BYTES: usize = 64 * 1024;
 const SESSION_WINDOW: usize = 8;
+
+pub(crate) fn paired_base_slot(slot: u8) -> Option<u8> {
+  match slot {
+    OUTBOUND_REQUEST_SLOT => Some(INBOUND_REQUEST_SLOT),
+    INBOUND_RESPONSE_SLOT => Some(OUTBOUND_RESPONSE_SLOT),
+    _ => None,
+  }
+}
 
 /// A captured snapshot ready to write or to compare against a pack.
 /// The metadata snapshot and body bytes live in private temporary files.
@@ -73,12 +84,7 @@ impl RequestPack {
     let mut seen = HashMap::new();
     let mut inputs = Vec::with_capacity(capture.bodies.len());
     for (index, body) in capture.bodies.iter().enumerate() {
-      let paired_slot = match body.slot {
-        OUTBOUND_REQUEST_SLOT => Some(INBOUND_REQUEST_SLOT),
-        INBOUND_RESPONSE_SLOT => Some(OUTBOUND_RESPONSE_SLOT),
-        _ => None,
-      };
-      let base = paired_slot.and_then(|slot| seen.get(&(body.request_id.as_str(), slot)).copied());
+      let base = paired_base_slot(body.slot).and_then(|slot| seen.get(&(body.request_id.as_str(), slot)).copied());
       seen.insert((body.request_id.as_str(), body.slot), index);
       inputs.push(InputBody {
         bytes: capture.bytes(body),
@@ -155,7 +161,7 @@ mod tests {
     )?
     .expect("packable fixture");
 
-    let tasks = 5 + FIELDS.len() + 1;
+    let tasks = 5 + FIELDS.len() + 1 /* live body references */ + 1 /* finalize */;
     assert_eq!(events.first(), Some(&CaptureProgress::Started { tasks: tasks as u64 }));
     assert_eq!(events.last(), Some(&CaptureProgress::TaskFinished));
     let completed = events

@@ -287,13 +287,18 @@ remain grouped under their shared session.
 
 Set `record_sessions = false` to disable live semantic capture without disabling request or usage persistence.
 
-The request DBs are not a single `requests.db` file. They record request and
-response metadata, and can also persist request bodies when
-`record_request_bodies = true`. Bodies larger than `body_max_bytes` (10 MiB by
-default) are omitted entirely; bodies at or below the limit are saved in full. Request
-metadata, headers, status, and errors are still recorded. This capture limit is
-independent of request admission: exceeding it skips body storage and continues
-forwarding the request. Request size limits are disabled by default.
+Each daily database records request and response metadata. With
+`record_request_bodies = true`, it also captures bodies up to `body_max_bytes`
+(10 MiB by default). Larger bodies are forwarded normally and their headers,
+status, and errors are still recorded. Request size limits are disabled by default.
+
+New daily databases store each distinct body once, keyed by SHA-256. A capture
+keeps its recorded HTTP headers and points to the body. For gzip and Zstandard,
+a successful decode stores the decoded bytes and sets a flag on that capture.
+If decoding fails, the capture keeps the original bytes. Similar bodies can
+share data through delta chains up to four levels deep. After an upgrade, the
+gateway finishes an active schema-v8 day inline and starts using this layout
+with the next new day.
 
 Configure the capture threshold in bytes using the matching config format.
 Omitting the setting defaults to 10 MiB (`10485760` bytes).

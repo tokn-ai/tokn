@@ -28,17 +28,33 @@ enum DayStorage {
   Sqlite {
     // Drop the connection before removing its private snapshot on Windows.
     conn: Connection,
+    has_body_store: bool,
     _snapshot: Option<tempfile::TempDir>,
   },
   Indexed(Box<CompressedArchive>),
 }
 
 impl DayConnection {
-  pub(super) fn read_indexed_body(&self, request_id: &str, slot: u8) -> Result<Option<(Vec<u8>, u8)>> {
-    if let DayStorage::Indexed(reader) = &self.0 {
-      return Ok(reader.read_body(request_id, slot)?);
+  fn sqlite(conn: Connection, snapshot: Option<tempfile::TempDir>) -> Result<Self> {
+    begin_read(&conn)?;
+    let has_body_store = tokn_persistence::requests::bodies::has_body_store(&conn)?;
+    Ok(Self(DayStorage::Sqlite {
+      conn,
+      has_body_store,
+      _snapshot: snapshot,
+    }))
+  }
+
+  pub(super) fn read_body(&self, request_id: &str, slot: u8) -> Result<Option<(Vec<u8>, u8)>> {
+    match &self.0 {
+      DayStorage::Indexed(reader) => Ok(reader.read_body(request_id, slot)?),
+      DayStorage::Sqlite {
+        conn,
+        has_body_store: true,
+        ..
+      } => Ok(tokn_persistence::requests::bodies::read(conn, request_id, slot)?),
+      DayStorage::Sqlite { .. } => Ok(None),
     }
-    Ok(None)
   }
 }
 
@@ -108,8 +124,7 @@ impl DayFile {
       return Ok(None);
     }
     let conn = tokn_persistence::open_readonly(&self.path, timeout)?;
-    begin_read(&conn)?;
-    Ok(Some(DayConnection(DayStorage::Sqlite { conn, _snapshot: None })))
+    Ok(Some(DayConnection::sqlite(conn, None)?))
   }
 }
 
@@ -141,9 +156,5 @@ fn open_archive(path: &Path, format: ArchiveFormat, timeout: Duration) -> Result
   let db = directory.path().join("requests.db");
   format.restore(input, &db)?;
   let conn = tokn_persistence::open_readonly(&db, timeout)?;
-  begin_read(&conn)?;
-  Ok(DayConnection(DayStorage::Sqlite {
-    conn,
-    _snapshot: Some(directory),
-  }))
+  DayConnection::sqlite(conn, Some(directory))
 }

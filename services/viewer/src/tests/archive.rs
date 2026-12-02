@@ -14,6 +14,52 @@ use tokn_persistence::indexed_archive::IndexedArchiveFormat;
 
 const DAY: &str = "2000-01-01";
 
+#[test]
+fn live_snapshot_and_indexed_readers_preserve_each_captures_decode_outcome() {
+  use bytes::Bytes;
+  use tokn_core::headers::HeaderMap;
+  use tokn_persistence::RequestEventHandler;
+
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path();
+  let db = path.join(format!("{DAY}.db"));
+  let json = serde_json::json!({"messages":[{"role":"user","content":"hello"}]});
+  let raw = Bytes::from(serde_json::to_vec(&json).unwrap());
+  let encoded = Bytes::from(zstd::stream::encode_all(raw.as_ref(), 0).unwrap());
+  let mut headers = HeaderMap::new();
+  headers.insert("content-encoding", "zstd");
+  let mut handler = RequestEventHandler::new(path.to_owned()).unwrap();
+  for (id, body) in [("valid", &encoded), ("invalid", &raw)] {
+    handler.on_started(id, 0, 946_684_800_000, None).unwrap();
+    handler
+      .on_extract(id, 0, "model", false, None, None, None, &headers, body)
+      .unwrap();
+    handler.on_completed(id, 0, 946_684_800_001).unwrap();
+  }
+  drop(handler);
+
+  let check = || {
+    for id in ["valid", "invalid"] {
+      let value = get_request_payload(path, DAY, id, None, RequestPayloadField::InboundReqBody)
+        .unwrap()
+        .unwrap();
+      assert_eq!(value.value, json);
+      let summary = get_request_llm_summary(path, DAY, id, None).unwrap().unwrap();
+      assert_eq!(summary.warning.is_some(), id == "invalid");
+      assert_eq!(summary.messages.len(), usize::from(id == "valid"));
+    }
+  };
+  check();
+  let stats = archive_requests_once(path, date!(2000 - 01 - 10), 1, ArchiveFormat::Zstd).unwrap();
+  assert_eq!(stats.archived, 1);
+  fs::remove_file(&db).unwrap();
+  check();
+  tokn_maintenance::migrate_request_archives(path, Some("pack.zst"), true).unwrap();
+  assert!(IndexedArchiveFormat::Zstd.path(&db).is_file());
+  fs::remove_file(db.with_extension("db.zstd")).unwrap();
+  check();
+}
+
 fn archive_fixture(dir: &Path, format: ArchiveFormat) {
   write_request(dir, DAY, "archived", 946_684_800_000, Some("session"), Some("provider"));
   let report = archive_requests_once(dir, date!(2000 - 01 - 10), 1, format).unwrap();
@@ -217,7 +263,7 @@ fn reads_decoded_pack_payloads_and_keeps_the_captured_headers() {
     .unwrap();
   assert_eq!(restored_bodies, 0);
   let (packed_body, flags) = metadata_snapshot
-    .read_indexed_body(request_id, tokn_persistence::request_archive::OUTBOUND_REQUEST_SLOT)
+    .read_body(request_id, tokn_persistence::request_archive::OUTBOUND_REQUEST_SLOT)
     .unwrap()
     .unwrap();
   assert_eq!(packed_body, request_bytes);

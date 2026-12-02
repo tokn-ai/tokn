@@ -487,7 +487,17 @@ mod tests {
   fn fixture() -> anyhow::Result<(RequestPack, String)> {
     let source = tempfile::tempdir()?;
     let day = source.path().join("day.db");
-    let conn = crate::requests::open_day_db(&day)?;
+    // Keep exercising the historical inline layout independently of the
+    // bootstrap schema used to create new live days.
+    let conn = Connection::open(&day)?;
+    crate::migrate::ensure_schema_table(&conn)?;
+    for migration in &crate::requests::MIGRATIONS[..8] {
+      conn.execute_batch(migration.sql)?;
+      conn.execute(
+        "INSERT INTO schema_migrations(version, name, applied_ts) VALUES (?1, ?2, 0)",
+        (migration.version, migration.name),
+      )?;
+    }
     conn.execute_batch(
       "INSERT INTO request_connection (request_id, ts) VALUES ('first', 1), ('second', 2);
        INSERT INTO request_metadata (request_id, session_id) VALUES ('first', 'session'), ('second', 'session');",
@@ -506,6 +516,76 @@ mod tests {
     let snapshot = RequestPack::capture(&StableFile::open(&day)?, &mut |_| Ok(()))?
       .ok_or_else(|| invalid_data("test database is not packable"))?;
     Ok((snapshot, target))
+  }
+
+  #[test]
+  fn live_slots_share_bytes_but_keep_their_decode_outcomes_after_archival() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ts = 1_700_000_000_000;
+    let day = directory.path().join(format!("{}.db", crate::requests::day_key(ts)));
+    let mut writer = crate::RequestEventHandler::new(directory.path().to_owned())?;
+    let mut headers = tokn_headers::HeaderMap::new();
+    headers.insert("content-encoding", "gzip");
+    let bytes = bytes::Bytes::from_static(b"hello");
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(&bytes)?;
+    for (id, wire) in [
+      ("decoded", bytes::Bytes::from(gzip.finish()?)),
+      ("fallback", bytes.clone()),
+    ] {
+      writer.on_started(id, 0, ts, None)?;
+      writer.on_extract(id, 0, "model", false, None, None, None, &headers, &wire)?;
+    }
+    drop(writer);
+    let db = Connection::open(&day)?;
+    // An upgraded day can still have inline fields alongside the new ones.
+    db.execute(
+      "UPDATE request_downstream SET inbound_resp_body = 'hello' WHERE request_id = 'decoded'",
+      [],
+    )?;
+    let source = StableFile::open(&day)?;
+    let snapshot = RequestPack::capture(&source, &mut |_| Ok(()))?.unwrap();
+    assert_eq!(snapshot.body_bytes(), 3 * bytes.len() as u64);
+    let mut output = Vec::new();
+    write(&snapshot, &mut output, &mut |_| Ok(()))?;
+    verify(&snapshot, &mut Cursor::new(&output), &mut |_| Ok(()))?;
+    let archive = IndexedPackReader::open(Cursor::new(&output), Duration::ZERO)?;
+    assert_eq!(
+      archive.read_body("decoded", 0)?,
+      Some((bytes.to_vec(), super::super::BODY_IS_DECODED))
+    );
+    assert_eq!(archive.read_body("fallback", 0)?, Some((bytes.to_vec(), 0)));
+    assert_eq!(
+      archive.read_body("decoded", super::super::INBOUND_RESPONSE_SLOT)?,
+      Some((bytes.to_vec(), super::super::BODY_IS_TEXT))
+    );
+    let unique: i64 = archive
+      .connection()
+      .query_row("SELECT count(*) FROM tokn_archive_objects", [], |r| r.get(0))?;
+    assert_eq!(unique, 1);
+
+    // A changed capture flag must block verification even when the source
+    // still has the same headers, object hashes and reconstructed bytes.
+    assert_eq!(
+      db.execute("UPDATE request_bodies SET flags = 0 WHERE request_id = 'decoded'", [])?,
+      1
+    );
+    let changed = RequestPack::capture(&source, &mut |_| Ok(()))?.unwrap();
+    assert!(verify(&changed, &mut Cursor::new(&output), &mut |_| Ok(())).is_err());
+
+    // Refuse a stale inline capture rather than picking one body silently.
+    db.execute(
+      "UPDATE request_downstream SET inbound_req_body = X'00' WHERE request_id = 'decoded'",
+      [],
+    )?;
+    assert!(RequestPack::capture(&source, &mut |_| Ok(()))?.is_none());
+    db.execute(
+      "UPDATE request_downstream SET inbound_req_body = NULL WHERE request_id = 'decoded'",
+      [],
+    )?;
+    db.execute("DELETE FROM request_bodies", [])?;
+    assert!(RequestPack::capture(&source, &mut |_| Ok(()))?.is_none());
+    Ok(())
   }
 
   fn rewrite_metadata(

@@ -218,13 +218,13 @@ fn load_request_content(
     (outbound_headers, outbound_request, outbound_decoded)
   };
   let inbound_response = conn
-    .read_indexed_body(request_id, INBOUND_RESPONSE_SLOT)?
+    .read_body(request_id, INBOUND_RESPONSE_SLOT)?
     .map_or(inbound_response, |(bytes, _)| bytes);
   let response_body = if !inbound_response.is_empty() {
     inbound_response
   } else {
     conn
-      .read_indexed_body(request_id, OUTBOUND_RESPONSE_SLOT)?
+      .read_body(request_id, OUTBOUND_RESPONSE_SLOT)?
       .map_or(outbound_response, |(bytes, _)| bytes)
   };
 
@@ -247,7 +247,7 @@ fn read_request_body(
   slot: u8,
   sqlite_body: Vec<u8>,
 ) -> Result<(Vec<u8>, bool)> {
-  if let Some((bytes, flags)) = conn.read_indexed_body(request_id, slot)? {
+  if let Some((bytes, flags)) = conn.read_body(request_id, slot)? {
     return Ok((bytes, flags & BODY_IS_DECODED != 0));
   }
   Ok((sqlite_body, false))

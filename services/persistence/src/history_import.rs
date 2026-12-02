@@ -19,8 +19,11 @@ use snafu::Snafu;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+mod bodies;
 
 const SESSION_TABLES: &[&str] = &[
   "sessions",
@@ -39,7 +42,16 @@ const REQUEST_TABLES: &[&str] = &[
   "request_metadata",
   "request_downstream",
   "request_upstream",
+  "body_objects",
+  "request_bodies",
 ];
+fn request_tables(version: i64) -> &'static [&'static str] {
+  if version == 8 {
+    &REQUEST_TABLES[..4]
+  } else {
+    REQUEST_TABLES
+  }
+}
 const REQUEST_ARCHIVE_EXTENSIONS: &[&str] = &["db.xz", "db.zstd", "db.zst", "db.lzma", "pack.xz", "pack.zst"];
 
 #[derive(Debug, Snafu)]
@@ -106,10 +118,10 @@ struct TableCapture {
   columns: Vec<String>,
   key_indexes: Vec<usize>,
   foreign_keys: Vec<Vec<Value>>,
-  rows: Vec<Vec<Value>>,
 }
 struct Capture {
   source: PathBuf,
+  reader: Connection,
   destination: PathBuf,
   sha256: String,
   version: i64,
@@ -150,7 +162,17 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
   PathBuf::from(name)
 }
 fn digest_file(path: &Path) -> Result<String> {
-  let digest = Sha256::digest(fs::read(path)?);
+  let mut input = fs::File::open(path)?;
+  let mut hasher = Sha256::new();
+  let mut buffer = [0; 64 * 1024];
+  loop {
+    let count = input.read(&mut buffer)?;
+    if count == 0 {
+      break;
+    }
+    hasher.update(&buffer[..count]);
+  }
+  let digest = hasher.finalize();
   let mut hex = String::with_capacity(64);
   for byte in digest {
     write!(hex, "{byte:02x}").expect("writing to a String cannot fail");
@@ -254,6 +276,7 @@ fn load_capture(
     &source,
     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
   )?;
+  crate::request_files::begin_read(&conn)?;
   if rows(&conn, "PRAGMA integrity_check")? != vec![vec![Value::Text("ok".into())]] {
     return Err(invalid(format!("Source integrity check failed: {}", source.display())));
   }
@@ -263,13 +286,17 @@ fn load_capture(
       source.display()
     )));
   }
-  validate_tables(&conn, "main", expected)?;
   let version = version(&conn, "main")?;
-  if version != i64::from(expected_version) {
+  if version != i64::from(expected_version) && !(is_day && version == 8) {
     return Err(invalid(format!(
       "Source schema version {version} is not current ({expected_version}): {}",
       source.display()
     )));
+  }
+  let expected = if is_day { request_tables(version) } else { expected };
+  validate_tables(&conn, "main", expected)?;
+  if is_day && version == 9 {
+    validate_body_layout(&conn)?;
   }
   let mut tables = Vec::new();
   for &name in expected {
@@ -295,16 +322,15 @@ fn load_capture(
       .iter()
       .map(|key| selected.iter().position(|column| column == *key).expect("selected key"))
       .collect();
-    let selected_sql = selected
+    let missing_key = keys
       .iter()
-      .map(|column| quote(column))
+      .map(|key| format!("{} IS NULL", quote(key)))
       .collect::<Vec<_>>()
-      .join(", ");
-    let table_rows = rows(&conn, &format!("SELECT {selected_sql} FROM {}", quote(name)))?;
-    if key_indexes.is_empty()
-      || table_rows
-        .iter()
-        .any(|row| key_indexes.iter().any(|&index| row[index] == Value::Null))
+      .join(" OR ");
+    if keys.is_empty()
+      || conn
+        .prepare(&format!("SELECT 1 FROM {} WHERE {missing_key} LIMIT 1", quote(name)))?
+        .exists([])?
     {
       return Err(invalid(format!(
         "Missing stable identity in {}/{name}",
@@ -317,18 +343,33 @@ fn load_capture(
       columns: selected,
       key_indexes,
       foreign_keys: rows(&conn, &format!("PRAGMA foreign_key_list({})", quote(name)))?,
-      rows: table_rows,
     });
   }
-  verify_source_unchanged(&source, &sha256)?;
   Ok(Capture {
     source,
+    reader: conn,
     destination,
     sha256,
     version,
     tables,
     is_day,
   })
+}
+
+fn validate_body_layout(conn: &Connection) -> Result<()> {
+  for (slot, (table, body, _)) in crate::request_archive::FIELDS.iter().enumerate() {
+    let sql = format!(
+      "SELECT 1 FROM request_bodies b LEFT JOIN {table} t USING(request_id)
+       WHERE b.slot=?1 AND (t.request_id IS NULL OR t.{body} IS NOT NULL) LIMIT 1"
+    );
+    if conn.prepare(&sql)?.exists([slot as i64])? {
+      return Err(invalid("Missing or conflicting request row for a captured body"));
+    }
+  }
+  if !crate::requests::bodies::all_objects_reachable(conn, "main")? {
+    return Err(invalid("Source contains an unreachable request body object"));
+  }
+  Ok(())
 }
 
 // Empty newly initialized day files are removed after rollback, including dry runs.
@@ -346,8 +387,9 @@ impl Drop for CreatedDays {
 /// Validate and insert a closed capture. With `commit = false`, every write is rolled back.
 ///
 /// Usage and sessions destinations must already exist at the current schema version.
-/// Existing rows are accepted only when all non-surrogate fields match exactly. A
-/// conflicting row aborts the entire import. Sources must contain at most nine days.
+/// Existing rows must match all non-surrogate fields. For body objects the
+/// reconstructed bytes must match, regardless of delta representation. A conflict
+/// aborts the entire import. Sources must contain at most nine days.
 pub fn import_history(source_root: &Path, destination: &DbPaths, commit: bool) -> Result<ImportReport> {
   directory(source_root)?;
   directory(&source_root.join("requests"))?;
@@ -497,13 +539,37 @@ pub fn import_history(source_root: &Path, destination: &DbPaths, commit: bool) -
     databases: Vec::new(),
   };
   for (capture, alias) in captures.iter().zip(&aliases) {
-    if version(&tx, alias)? != capture.version {
+    let mut target_version = version(&tx, alias)?;
+    if capture.is_day && target_version == 8 && capture.version == 9 {
+      // Add the two empty tables alongside any existing inline rows. Qualifying
+      // the DDL keeps this upgrade in the same transaction as the entire import.
+      validate_tables(&tx, alias, request_tables(8))?;
+      let migration = &crate::requests::MIGRATIONS[8];
+      let schema = migration
+        .sql
+        .replace("CREATE TABLE ", &format!("CREATE TABLE {}.", quote(alias)))
+        .replace("CREATE INDEX ", &format!("CREATE INDEX {}.", quote(alias)));
+      tx.execute_batch(&schema)?;
+      tx.execute(
+        &format!(
+          "INSERT INTO {} (version, name, applied_ts) VALUES (?1, ?2, unixepoch())",
+          qualified(alias, "schema_migrations")
+        ),
+        (migration.version, migration.name),
+      )?;
+      target_version = 9;
+    }
+    if target_version != capture.version && !(capture.is_day && capture.version == 8 && target_version == 9) {
       return Err(invalid(format!(
         "Schema version mismatch: {}",
         capture.destination.display()
       )));
     }
-    let expected: Vec<_> = capture.tables.iter().map(|table| table.name.as_str()).collect();
+    let expected: Vec<_> = if capture.is_day {
+      request_tables(target_version).to_vec()
+    } else {
+      capture.tables.iter().map(|table| table.name.as_str()).collect()
+    };
     validate_tables(&tx, alias, &expected)?;
     let mut database = DatabaseImportReport {
       source: capture.source.clone(),
@@ -513,7 +579,7 @@ pub fn import_history(source_root: &Path, destination: &DbPaths, commit: bool) -
       tables: Vec::new(),
     };
     for table in &capture.tables {
-      let table_report = import_table(&tx, alias, table)?;
+      let table_report = import_table(&tx, alias, capture, target_version, table)?;
       report.inserted_total += table_report.inserted;
       report.identical_skipped_total += table_report.identical_skipped;
       database.tables.push(table_report);
@@ -524,8 +590,13 @@ pub fn import_history(source_root: &Path, destination: &DbPaths, commit: bool) -
   // deferred constraints, and scanning the host's entire history is unnecessary.
   for (capture, alias) in captures.iter().zip(&aliases) {
     for table in &capture.tables {
-      validate_imported_foreign_keys(&tx, alias, table)?;
+      // A reused object may have a different base in this database. The body
+      // importer validates the actual target chain when it selects that object.
+      if !(capture.is_day && table.name == "body_objects") {
+        validate_imported_foreign_keys(&tx, alias, &capture.reader, table)?;
+      }
     }
+    verify_source_unchanged(&capture.source, &capture.sha256)?;
   }
   if commit {
     tx.commit()?;
@@ -572,7 +643,13 @@ fn validate_target(capture: &Capture, captures: &[Capture], source_root: &Path) 
   Ok(())
 }
 
-fn import_table(conn: &Connection, alias: &str, table: &TableCapture) -> Result<TableImportReport> {
+fn import_table(
+  conn: &Connection,
+  alias: &str,
+  capture: &Capture,
+  target_version: i64,
+  table: &TableCapture,
+) -> Result<TableImportReport> {
   let name = &table.name;
   if columns(conn, alias, name)? != table.schema {
     return Err(invalid(format!("Column schema mismatch: {alias}/{name}")));
@@ -583,6 +660,12 @@ fn import_table(conn: &Connection, alias: &str, table: &TableCapture) -> Result<
   )? != table.foreign_keys
   {
     return Err(invalid(format!("Foreign key schema mismatch: {alias}/{name}")));
+  }
+  if capture.is_day && name == "body_objects" {
+    if table.columns != ["base", "depth", "hash", "payload", "size"] {
+      return Err(invalid("Unexpected request body object columns"));
+    }
+    return bodies::import(&capture.reader, conn, alias);
   }
   let selected = table
     .columns
@@ -605,7 +688,14 @@ fn import_table(conn: &Connection, alias: &str, table: &TableCapture) -> Result<
     inserted: 0,
     identical_skipped: 0,
   };
-  for row in &table.rows {
+  let mut input = capture
+    .reader
+    .prepare(&format!("SELECT {selected} FROM {}", quote(name)))?;
+  let mut source_rows = input.query([])?;
+  while let Some(source_row) = source_rows.next()? {
+    let row: Vec<Value> = (0..table.columns.len())
+      .map(|i| source_row.get(i))
+      .collect::<rusqlite::Result<_>>()?;
     let keys = table.key_indexes.iter().map(|&index| &row[index]);
     let existing = find
       .query_row(params_from_iter(keys), |row| {
@@ -615,21 +705,62 @@ fn import_table(conn: &Connection, alias: &str, table: &TableCapture) -> Result<
       })
       .optional()?;
     if let Some(existing) = existing {
-      if existing != *row {
+      if existing != row || !same_body_references(conn, alias, capture, target_version, table, source_row)? {
         return Err(invalid(format!(
           "Nonidentical collision: {alias}/{name}; no history imported"
         )));
       }
       report.identical_skipped += 1;
     } else {
-      insert.execute(params_from_iter(row))?;
+      insert.execute(params_from_iter(&row))?;
       report.inserted += 1;
     }
   }
   Ok(report)
 }
 
-fn validate_imported_foreign_keys(conn: &Connection, alias: &str, table: &TableCapture) -> Result<()> {
+fn same_body_references(
+  conn: &Connection,
+  alias: &str,
+  capture: &Capture,
+  target_version: i64,
+  table: &TableCapture,
+  source_row: &rusqlite::Row<'_>,
+) -> Result<bool> {
+  let slots = match table.name.as_str() {
+    "request_downstream" => "(0,3)",
+    "request_upstream" => "(1,2)",
+    _ => return Ok(true),
+  };
+  if !capture.is_day || target_version < 9 {
+    return Ok(true);
+  }
+  let id: String = source_row.get(table.key_indexes[0])?;
+  let references = |db: &Connection, schema: &str| -> Result<Vec<(u8, [u8; 32], u8)>> {
+    let sql = format!(
+      "SELECT slot, body_hash, flags FROM {} WHERE request_id=?1 AND slot IN {slots} ORDER BY slot",
+      qualified(schema, "request_bodies")
+    );
+    let mut stmt = db.prepare_cached(&sql)?;
+    let rows = stmt
+      .query_map([&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+      .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+  };
+  let source = if capture.version == 8 {
+    Vec::new()
+  } else {
+    references(&capture.reader, "main")?
+  };
+  Ok(source == references(conn, alias)?)
+}
+
+fn validate_imported_foreign_keys(
+  conn: &Connection,
+  alias: &str,
+  source: &Connection,
+  table: &TableCapture,
+) -> Result<()> {
   let ids: BTreeSet<_> = table
     .foreign_keys
     .iter()
@@ -667,13 +798,21 @@ fn validate_imported_foreign_keys(conn: &Connection, alias: &str, table: &TableC
       qualified(alias, &parent),
       predicates.join(" AND ")
     ))?;
-    for row in &table.rows {
-      if indexes.iter().any(|&index| row[index] == Value::Null) {
+    let selected = indexes
+      .iter()
+      .map(|&i| quote(&table.columns[i]))
+      .collect::<Vec<_>>()
+      .join(",");
+    let mut input = source.prepare(&format!("SELECT {selected} FROM {}", quote(&table.name)))?;
+    let mut source_rows = input.query([])?;
+    while let Some(row) = source_rows.next()? {
+      let values = (0..indexes.len())
+        .map(|i| row.get::<_, Value>(i))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+      if values.contains(&Value::Null) {
         continue;
       }
-      let found = statement
-        .query_row(params_from_iter(indexes.iter().map(|&index| &row[index])), |_| Ok(()))
-        .optional()?;
+      let found = statement.query_row(params_from_iter(&values), |_| Ok(())).optional()?;
       if found.is_none() {
         return Err(invalid(format!("Imported foreign key missing: {alias}/{}", table.name)));
       }
