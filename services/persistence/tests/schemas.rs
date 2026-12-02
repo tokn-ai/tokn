@@ -7,7 +7,7 @@ const REQUESTS_V0_0_0: &str = include_str!("../schemas/snapshot/requests/v0.0.0.
 const REQUESTS_V0_1_1: &str = include_str!("../schemas/snapshot/requests/v0.1.1.sql");
 const REQUESTS_V0_2_0: &str = include_str!("../schemas/snapshot/requests/v0.2.0.sql");
 const REQUESTS_SQUASH_V0_1_1: &str = include_str!("../schemas/squash/requests/v0.0.0_v0.1.1_0001_0006.sql");
-const REQUESTS_SQUASH_V0_2_0: &str = include_str!("../schemas/squash/requests/v0.1.1_v0.2.0_0006_0008.sql");
+const REQUESTS_SQUASH_V0_2_0: &str = include_str!("../schemas/squash/requests/v0.1.1_v0.2.0_0006_0009.sql");
 const REQUESTS_MIGRATIONS: &[Migration] = &[
   Migration {
     version: 1,
@@ -48,6 +48,11 @@ const REQUESTS_MIGRATIONS: &[Migration] = &[
     version: 8,
     name: "metadata_json",
     sql: include_str!("../schemas/migrations/requests/0008_metadata_json.sql"),
+  },
+  Migration {
+    version: 9,
+    name: "body_objects",
+    sql: include_str!("../schemas/migrations/requests/0009_body_objects.sql"),
   },
 ];
 
@@ -158,7 +163,7 @@ const REQUESTS_V0_2_0_CASE: DbCase = DbCase {
   v0_0_0: REQUESTS_V0_0_0,
   target_snapshot: REQUESTS_V0_2_0,
   target_squash: REQUESTS_SQUASH_V0_2_0,
-  target_version: 8,
+  target_version: 9,
   squash_start_version: 6,
   migrations: REQUESTS_MIGRATIONS,
   meta_json: include_str!("fixtures/requests_meta_v0.2.0.json"),
@@ -440,16 +445,25 @@ fn dump_state(conn: &Connection) -> DbState {
 }
 
 fn read_table_rows(conn: &Connection, table: &str) -> Vec<Value> {
-  let sql = format!("SELECT rowid, * FROM \"{}\" ORDER BY rowid", table.replace('"', "\"\""));
+  let order: String = conn
+    .query_row(
+      "SELECT CASE WHEN wr THEN (SELECT group_concat(cid + 1, ',' ORDER BY pk)
+       FROM pragma_table_info(?1) WHERE pk > 0) ELSE 'rowid' END
+     FROM pragma_table_list WHERE schema = 'main' AND name = ?1",
+      [table],
+      |row| row.get(0),
+    )
+    .unwrap();
+  let sql = format!("SELECT * FROM \"{}\" ORDER BY {order}", table.replace('"', "\"\""));
   let mut stmt = conn.prepare(&sql).unwrap();
-  let col_names: Vec<String> = (1..stmt.column_count())
+  let col_names: Vec<String> = (0..stmt.column_count())
     .map(|i| stmt.column_name(i).unwrap_or("").to_string())
     .collect();
   let rows = stmt
     .query_map([], |row| {
       let mut out = Map::new();
       for (offset, name) in col_names.iter().enumerate() {
-        let value = row.get_ref(offset + 1)?;
+        let value = row.get_ref(offset)?;
         out.insert(name.clone(), value_to_json(value));
       }
       Ok(Value::Object(out))

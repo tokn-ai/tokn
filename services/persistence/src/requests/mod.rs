@@ -18,6 +18,7 @@ use time::macros::format_description;
 
 use crate::Result;
 
+pub mod bodies;
 pub mod stages;
 
 pub use stages::{RequestEventHandler, RequestPersistenceOptions};
@@ -65,6 +66,11 @@ pub const MIGRATIONS: &[migrate::Migration] = &[
     version: 8,
     name: "metadata_json",
     sql: include_str!("../../schemas/migrations/requests/0008_metadata_json.sql"),
+  },
+  migrate::Migration {
+    version: 9,
+    name: "body_objects",
+    sql: include_str!("../../schemas/migrations/requests/0009_body_objects.sql"),
   },
 ];
 
@@ -203,7 +209,7 @@ impl RequestsDb {
 
 impl DayConnection {
   fn open(path: &Path) -> Result<Self> {
-    let connection = open_day_db(path)?;
+    let connection = open_recording_day(path)?;
     let identity = same_file::Handle::from_path(path)?;
     Ok(Self { connection, identity })
   }
@@ -213,20 +219,34 @@ impl DayConnection {
   }
 }
 
+/// Finish an existing v8 day inline. Taking the normal migration backup of a
+/// large active day can wait for an explicit migration.
+fn open_recording_day(path: &Path) -> Result<Connection> {
+  let mut connection = Connection::open(path)?;
+  if migrate::read_current_version(&connection)? != 8 {
+    migrate_day(&mut connection, path)?;
+  }
+  Ok(connection)
+}
+
 /// Open a single day file (creating + migrating as needed).
 pub fn open_day_db(path: &Path) -> Result<Connection> {
   if let Some(parent) = path.parent() {
     std::fs::create_dir_all(parent)?;
   }
   let mut conn = Connection::open(path)?;
+  migrate_day(&mut conn, path)?;
+  Ok(conn)
+}
+
+fn migrate_day(conn: &mut Connection, path: &Path) -> Result<()> {
   migrate::apply(
-    &mut conn,
+    conn,
     path,
     "requests",
     migrate::Bootstrap { sql: BOOTSTRAP },
     MIGRATIONS,
-  )?;
-  Ok(conn)
+  )
 }
 
 /// Compose a row-level `request_id` from the base id and attempt number.
@@ -305,7 +325,8 @@ pub fn read_request_row(
     if !path.exists() {
       continue;
     }
-    let conn = open_day_db(&path)?;
+    let conn = open_recording_day(&path)?;
+    crate::request_files::begin_read(&conn)?;
     if let Some(row) = select_row(&conn, request_id)? {
       return Ok(Some(row));
     }
@@ -326,8 +347,26 @@ fn select_row(conn: &Connection, request_id: &str) -> Result<Option<serde_json::
     return Ok(None);
   };
   let mut out = serde_json::Map::with_capacity(col_count);
+  let has_body_store = bodies::has_body_store(conn)?;
   for (i, name) in col_names.iter().enumerate() {
-    let val = row.get_ref(i)?;
+    let body = if has_body_store {
+      match crate::request_archive::FIELDS
+        .iter()
+        .position(|(_, column, _)| column == name)
+      {
+        Some(slot) => bodies::read(conn, request_id, slot as u8)?,
+        None => None,
+      }
+    } else {
+      None
+    };
+    let val = match &body {
+      Some((bytes, flags)) if flags & crate::request_archive::BODY_IS_TEXT != 0 => {
+        rusqlite::types::ValueRef::Text(bytes)
+      }
+      Some((bytes, _)) => rusqlite::types::ValueRef::Blob(bytes),
+      None => row.get_ref(i)?,
+    };
     let json = match val {
       rusqlite::types::ValueRef::Null => serde_json::Value::Null,
       rusqlite::types::ValueRef::Integer(n) => serde_json::Value::Number(n.into()),
@@ -365,6 +404,8 @@ mod tests {
     let path = dir.join("2099-01-01.db");
     let conn = open_day_db(&path).unwrap();
     for (table, columns) in [
+      ("body_objects", &["hash", "base", "depth", "size", "payload"][..]),
+      ("request_bodies", &["request_id", "slot", "body_hash", "flags"][..]),
       (
         "request_connection",
         &[
@@ -455,7 +496,41 @@ mod tests {
       .unwrap()
       .query_row([], |r| r.get(0))
       .unwrap();
-    assert_eq!(v, 8);
+    assert_eq!(v, i64::from(latest_version()));
+  }
+
+  #[test]
+  fn writer_finishes_inline_day_then_starts_object_storage_on_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("2000-01-01.db");
+    let conn = Connection::open(&old).unwrap();
+    migrate::ensure_schema_table(&conn).unwrap();
+    for migration in MIGRATIONS.iter().take(8) {
+      conn.execute_batch(migration.sql).unwrap();
+      conn
+        .execute(
+          "INSERT INTO schema_migrations VALUES (?1,?2,0)",
+          (migration.version, migration.name),
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let mut writer = RequestEventHandler::new(dir.path().to_owned()).unwrap();
+    for (id, ts) in [("inline", 946_684_800_000), ("object", 946_771_200_000)] {
+      writer.on_started(id, 0, ts, None).unwrap();
+      writer
+        .on_upstream_body(id, 0, &bytes::Bytes::from_static(b"payload"))
+        .unwrap();
+      writer.on_completed(id, 0, ts).unwrap();
+    }
+    let old_conn = Connection::open(&old).unwrap();
+    assert_eq!(migrate::read_current_version(&old_conn).unwrap(), 8);
+    assert!(!migrate::backup_path(&old).exists());
+    let next = Connection::open(dir.path().join("2000-01-02.db")).unwrap();
+    assert!(bodies::has_body_store(&next).unwrap());
+    for (db, id) in [(&old_conn, "inline"), (&next, "object")] {
+      assert_eq!(select_row(db, id).unwrap().unwrap()["outbound_resp_body"], "payload");
+    }
   }
 
   #[test]

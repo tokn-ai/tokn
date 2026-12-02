@@ -17,6 +17,10 @@ use tokn_core::request_event::stage::{
 use tokn_core::request_event::{IngressRejection, RecordEvent};
 use tokn_core::request_event::{RequestEndpoint, RequestEvent, RequestEventPayload};
 use tokn_headers::{HeaderMap, TemplateVars};
+use tokn_persistence::request_archive::{
+  BODY_IS_DECODED, INBOUND_REQUEST_SLOT, INBOUND_RESPONSE_SLOT, OUTBOUND_REQUEST_SLOT, OUTBOUND_RESPONSE_SLOT,
+};
+use tokn_persistence::requests::bodies;
 use tokn_persistence::{RequestEventHandler, RequestPersistenceOptions};
 
 fn tempdir() -> PathBuf {
@@ -97,10 +101,14 @@ fn classified(mut event: StageEvent, source: RequestClassificationSource) -> Sta
 }
 
 fn built_headers() -> StageEvent {
-  let mut h = HeaderMap::new();
-  h.insert("authorization", "Bearer secret");
+  let mut headers = HeaderMap::new();
+  headers.insert("authorization", "Bearer secret");
+  built_headers_with(headers)
+}
+
+fn built_headers_with(headers: HeaderMap) -> StageEvent {
   StageEvent::BuildHeaders(BuiltHeadersSummary {
-    headers: h,
+    headers,
     vars: TemplateVars::default(),
     agent_id: Default::default(),
   })
@@ -165,6 +173,17 @@ fn fetch_row(dir: &Path, request_id: &str) -> std::collections::HashMap<String, 
       for (i, name) in col_names.iter().enumerate() {
         let v: Value = row.get(i).unwrap();
         m.insert(name.clone(), v);
+      }
+      for (slot, field) in [
+        (INBOUND_REQUEST_SLOT, "inbound_req_body"),
+        (OUTBOUND_REQUEST_SLOT, "outbound_req_body"),
+        (OUTBOUND_RESPONSE_SLOT, "outbound_resp_body"),
+        (INBOUND_RESPONSE_SLOT, "inbound_resp_body"),
+      ] {
+        if let Some((bytes, _)) = bodies::read(&conn, request_id, slot).unwrap() {
+          assert!(is_null(&m[field]), "referenced body was also stored inline");
+          m.insert(field.into(), Value::Blob(bytes));
+        }
       }
       return m;
     }
@@ -276,6 +295,171 @@ fn happy_path_persists_all_stages() {
   assert!(ctx(&row)["latency_header_ms"].as_i64().is_some());
   assert!(ctx(&row)["latency_ms"].as_i64().is_some());
   assert!(is_null(&row["request_error"]));
+}
+
+#[test]
+fn separate_header_and_body_events_preserve_capture_flags_across_replacement() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut handler = RequestEventHandler::new(dir.path().into()).unwrap();
+  let id = "request";
+  handler.on_started(id, 0, 0, None).unwrap();
+  let db = Connection::open(first_db_path(dir.path())).unwrap();
+  let mut headers = HeaderMap::new();
+  headers.insert("content-encoding", "zstd");
+  let plain = Bytes::from_static(b"hello");
+  let compressed = Bytes::from(zstd::encode_all(plain.as_ref(), 1).unwrap());
+  handler.on_build_headers(id, 0, &headers).unwrap();
+  handler.on_convert_request(id, 0, &compressed).unwrap();
+  assert_eq!(
+    bodies::read(&db, id, OUTBOUND_REQUEST_SLOT).unwrap(),
+    Some((plain.to_vec(), BODY_IS_DECODED))
+  );
+  // The transport reports different bytes under the same original header.
+  handler
+    .on_upstream_req(id, 0, "POST", "/test", &headers, &plain)
+    .unwrap();
+  assert_eq!(
+    bodies::read(&db, id, OUTBOUND_REQUEST_SLOT).unwrap(),
+    Some((plain.to_vec(), 0))
+  );
+
+  handler.on_upstream_body(id, 0, &compressed).unwrap();
+  assert_eq!(
+    bodies::read(&db, id, OUTBOUND_RESPONSE_SLOT).unwrap(),
+    Some((compressed.to_vec(), 0))
+  );
+  let mut incorrect_headers = headers.clone();
+  incorrect_headers.insert("content-length", "1");
+  handler.on_upstream_resp(id, 0, 9, 200, &incorrect_headers).unwrap();
+  assert_eq!(
+    bodies::read(&db, id, OUTBOUND_RESPONSE_SLOT).unwrap(),
+    Some((compressed.to_vec(), 0))
+  );
+  handler.on_upstream_resp(id, 0, 10, 200, &headers).unwrap();
+  handler.on_send(id, 0, 11, 200, &headers).unwrap();
+  assert_eq!(
+    bodies::read(&db, id, OUTBOUND_RESPONSE_SLOT).unwrap(),
+    Some((plain.to_vec(), BODY_IS_DECODED))
+  );
+  // A metadata update failure must also roll back the body reference and object.
+  db.execute_batch("CREATE TRIGGER reject_update BEFORE UPDATE ON request_upstream BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+  assert!(handler
+    .on_upstream_body(id, 0, &Bytes::from_static(b"replacement"))
+    .is_err());
+  assert_eq!(
+    bodies::read(&db, id, OUTBOUND_RESPONSE_SLOT).unwrap(),
+    Some((plain.to_vec(), BODY_IS_DECODED))
+  );
+  assert_eq!(
+    db.query_row("SELECT count(*) FROM body_objects", [], |row| row.get::<_, i64>(0))
+      .unwrap(),
+    1
+  );
+}
+
+#[test]
+fn interleaved_attempts_share_objects_while_retaining_independent_flags() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut handler = RequestEventHandler::new(dir.path().into()).unwrap();
+  let plain = Bytes::from_static(b"hello");
+  let compressed = Bytes::from(zstd::encode_all(plain.as_ref(), 1).unwrap());
+  let mut encoded = HeaderMap::new();
+  encoded.insert("content-encoding", "zstd");
+  for (id, attempt) in [("first", 0), ("other", 0), ("first", 1)] {
+    handler.handle(&r2(
+      id,
+      attempt,
+      StageEvent::Started {
+        request_endpoint: Endpoint::Responses.into(),
+      },
+    ));
+  }
+  handler.handle(&r2("other", 0, built_headers_with(HeaderMap::new())));
+  handler.handle(&r2("first", 1, built_headers_with(encoded.clone())));
+  handler.handle(&r2("first", 0, built_headers_with(encoded.clone())));
+  handler.handle(&r2("first", 0, converted_request(&compressed)));
+  handler.handle(&rr(
+    "other",
+    0,
+    RecordEvent::UpstreamBody {
+      body: compressed.clone(),
+      error: None,
+    },
+  ));
+  handler.handle(&r2("first", 1, converted_request(&plain)));
+  handler.handle(&r2("first", 0, completed(false, 1)));
+  handler.handle(&rr(
+    "other",
+    0,
+    RecordEvent::UpstreamResp {
+      status: 200,
+      headers: encoded,
+    },
+  ));
+  handler.handle(&r2("other", 0, converted_request(&plain)));
+  handler.handle(&r2("other", 0, completed(true, 1)));
+  handler.handle(&r2("first", 1, completed(true, 2)));
+
+  let db = Connection::open(first_db_path(dir.path())).unwrap();
+  for (id, slot, flags) in [
+    ("first", OUTBOUND_REQUEST_SLOT, BODY_IS_DECODED),
+    ("first:1", OUTBOUND_REQUEST_SLOT, 0),
+    ("other", OUTBOUND_REQUEST_SLOT, 0),
+    ("other", OUTBOUND_RESPONSE_SLOT, BODY_IS_DECODED),
+  ] {
+    assert_eq!(bodies::read(&db, id, slot).unwrap(), Some((plain.to_vec(), flags)));
+  }
+  assert_eq!(
+    db.query_row("SELECT count(*) FROM body_objects", [], |row| row.get::<_, i64>(0))
+      .unwrap(),
+    1
+  );
+}
+
+#[test]
+fn a_bodyless_conversion_preserves_transport_bytes_and_distinguishes_an_empty_body() {
+  let dir = tempfile::tempdir().unwrap();
+  let mut handler = RequestEventHandler::new(dir.path().into()).unwrap();
+  let id = "stream";
+  handler.handle(&r2(
+    id,
+    0,
+    StageEvent::Started {
+      request_endpoint: Endpoint::Responses.into(),
+    },
+  ));
+  handler.handle(&r2(id, 0, converted_response(200, None)));
+  let db = Connection::open(first_db_path(dir.path())).unwrap();
+  assert_eq!(bodies::read(&db, id, INBOUND_RESPONSE_SLOT).unwrap(), None);
+
+  handler.handle(&rr(
+    id,
+    0,
+    RecordEvent::ConvertedBody {
+      body: Bytes::new(),
+      error: None,
+    },
+  ));
+  handler.handle(&r2(id, 0, converted_response(200, None)));
+  assert_eq!(
+    bodies::read(&db, id, INBOUND_RESPONSE_SLOT).unwrap(),
+    Some((Vec::new(), 0))
+  );
+
+  let body = Bytes::from_static(b"data: message");
+  handler.handle(&rr(
+    id,
+    0,
+    RecordEvent::ConvertedBody {
+      body: body.clone(),
+      error: None,
+    },
+  ));
+  handler.handle(&r2(id, 0, converted_response(200, None)));
+  assert_eq!(
+    bodies::read(&db, id, INBOUND_RESPONSE_SLOT).unwrap(),
+    Some((body.to_vec(), 0))
+  );
 }
 
 #[test]

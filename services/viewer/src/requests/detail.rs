@@ -96,12 +96,12 @@ pub fn get_request_payload(
     return Ok(None);
   };
 
-  let indexed_body = field
+  let stored_body = field
     .body_slot()
-    .map(|slot| conn.read_indexed_body(request_id, slot))
+    .map(|slot| conn.read_body(request_id, slot))
     .transpose()?
     .flatten();
-  let body = match &indexed_body {
+  let body = match &stored_body {
     Some((bytes, flags)) if flags & BODY_IS_TEXT != 0 => ValueRef::Text(bytes),
     Some((bytes, _)) => ValueRef::Blob(bytes),
     None => row.get_ref(0)?,

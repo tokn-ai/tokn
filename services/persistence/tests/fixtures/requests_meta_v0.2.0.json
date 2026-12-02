@@ -1,5 +1,5 @@
 {
-  "expected_version": 8,
+  "expected_version": 9,
   "input": [
     {
       "table": "requests",
@@ -35,6 +35,14 @@
     }
   ],
   "output": [
+    {
+      "table": "body_objects",
+      "columns": ["hash", "base", "depth", "size", "payload"]
+    },
+    {
+      "table": "request_bodies",
+      "columns": ["request_id", "slot", "body_hash", "flags"]
+    },
     {
       "table": "request_connection",
       "columns": [

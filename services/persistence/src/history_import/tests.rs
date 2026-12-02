@@ -24,18 +24,12 @@ fn capture_table(conn: &Connection, name: &str) -> TableCapture {
     .enumerate()
     .filter_map(|(index, column)| (column.primary_key != 0).then_some(index))
     .collect();
-  let selected = columns
-    .iter()
-    .map(|column| quote(column))
-    .collect::<Vec<_>>()
-    .join(", ");
   TableCapture {
     name: name.into(),
     schema,
     columns,
     key_indexes,
     foreign_keys: rows(conn, &format!("PRAGMA foreign_key_list({})", quote(name))).unwrap(),
-    rows: rows(conn, &format!("SELECT {selected} FROM {}", quote(name))).unwrap(),
   }
 }
 
@@ -60,23 +54,23 @@ fn deferred_foreign_keys_check_complete_composite_keys_and_nullable_references()
      INSERT INTO child VALUES (1, 'a', 'one', 'known'), (2, NULL, 'absent', NULL), (3, 'absent', NULL, NULL);",
   )
   .unwrap();
-  validate_imported_foreign_keys(&tx, "main", &capture_table(&tx, "child")).unwrap();
+  validate_imported_foreign_keys(&tx, "main", &tx, &capture_table(&tx, "child")).unwrap();
 
   // Both components exist individually, but their pair does not.
   tx.execute("INSERT INTO child VALUES (4, 'a', 'two', 'known')", [])
     .unwrap();
   assert!(
-    validate_imported_foreign_keys(&tx, "main", &capture_table(&tx, "child"))
+    validate_imported_foreign_keys(&tx, "main", &tx, &capture_table(&tx, "child"))
       .unwrap_err()
       .to_string()
       .contains("Imported foreign key missing")
   );
   tx.execute("INSERT INTO parent VALUES ('a', 'two')", []).unwrap();
-  validate_imported_foreign_keys(&tx, "main", &capture_table(&tx, "child")).unwrap();
+  validate_imported_foreign_keys(&tx, "main", &tx, &capture_table(&tx, "child")).unwrap();
 
   tx.execute("INSERT INTO child VALUES (5, 'a', 'one', 'missing-tag')", [])
     .unwrap();
-  assert!(validate_imported_foreign_keys(&tx, "main", &capture_table(&tx, "child")).is_err());
+  assert!(validate_imported_foreign_keys(&tx, "main", &tx, &capture_table(&tx, "child")).is_err());
   tx.rollback().unwrap();
   assert_eq!(
     rows(&conn, "SELECT count(*) FROM child").unwrap(),
@@ -95,7 +89,7 @@ fn implicit_foreign_key_columns_are_reported_as_unsupported() {
      INSERT INTO child VALUES (1, 1);",
     )
     .unwrap();
-  let error = validate_imported_foreign_keys(&conn, "main", &capture_table(&conn, "child")).unwrap_err();
+  let error = validate_imported_foreign_keys(&conn, "main", &conn, &capture_table(&conn, "child")).unwrap_err();
   assert!(error.to_string().contains("Unsupported implicit foreign key schema"));
 }
 

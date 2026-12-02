@@ -824,6 +824,7 @@ fn playback_request_connection(
   ctx: PlaybackFileContext<'_>,
   progress: &mut impl FnMut(PlaybackProgressEvent),
 ) -> Result<()> {
+  let has_body_store = crate::requests::bodies::has_body_store(requests)?;
   let order_index = request_order_index(requests)?;
   let playback_ts = if migrate::read_current_version(requests)? < REQUESTS_TS_MILLIS_SCHEMA_VERSION {
     "ts * 1000"
@@ -852,7 +853,12 @@ fn playback_request_connection(
       emit_playback_row_progress(progress, ctx, report);
       continue;
     }
-    let (headers, body, response_body) = select_playback_payload(requests, &request_id)?;
+    let PlaybackPayload {
+      headers,
+      body,
+      response_body,
+      decoded,
+    } = select_playback_payload(requests, &request_id, has_body_store)?;
     let header_json = parse_json_bytes(&headers).unwrap_or(Value::Null);
     let body_json = if body.is_empty() {
       if headers_expect_body(&header_json) {
@@ -868,7 +874,7 @@ fn playback_request_connection(
       }
       Value::Null
     } else {
-      let decoded = match decode_request_body(&header_json, &body) {
+      let decoded = match decode_request_body(&header_json, body, decoded) {
         Ok(decoded) => decoded,
         Err(e) => {
           tracing::warn!(
@@ -948,22 +954,40 @@ fn request_db_files(dir: &Path) -> Result<Vec<PathBuf>> {
   Ok(files)
 }
 
-fn select_playback_payload(requests: &Connection, request_id: &str) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-  requests
-    .query_row(
-      "SELECT inbound_req_headers, inbound_req_body, inbound_resp_body
+struct PlaybackPayload {
+  headers: Vec<u8>,
+  body: Vec<u8>,
+  response_body: Vec<u8>,
+  decoded: bool,
+}
+
+fn select_playback_payload(requests: &Connection, request_id: &str, has_body_store: bool) -> Result<PlaybackPayload> {
+  use crate::request_archive::{BODY_IS_DECODED, INBOUND_REQUEST_SLOT, INBOUND_RESPONSE_SLOT};
+
+  let mut result = requests.query_row(
+    "SELECT inbound_req_headers, inbound_req_body, inbound_resp_body
        FROM requests
        WHERE request_id = ?1",
-      params![request_id],
-      |r| {
-        Ok((
-          r.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default(),
-          r.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
-          r.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
-        ))
-      },
-    )
-    .map_err(Into::into)
+    params![request_id],
+    |r| {
+      Ok(PlaybackPayload {
+        headers: r.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default(),
+        body: r.get::<_, Option<Vec<u8>>>(1)?.unwrap_or_default(),
+        response_body: r.get::<_, Option<Vec<u8>>>(2)?.unwrap_or_default(),
+        decoded: false,
+      })
+    },
+  )?;
+  if has_body_store {
+    if let Some((bytes, flags)) = crate::requests::bodies::read(requests, request_id, INBOUND_REQUEST_SLOT)? {
+      result.body = bytes;
+      result.decoded = flags & BODY_IS_DECODED != 0;
+    }
+    if let Some((bytes, _)) = crate::requests::bodies::read(requests, request_id, INBOUND_RESPONSE_SLOT)? {
+      result.response_body = bytes;
+    }
+  }
+  Ok(result)
 }
 
 fn count_request_rows(paths: &[PathBuf]) -> Result<u64> {
@@ -1073,19 +1097,22 @@ fn check_latest_heads(
   Ok(out)
 }
 
-fn decode_request_body(headers: &Value, body: &[u8]) -> std::result::Result<Vec<u8>, String> {
+fn decode_request_body(headers: &Value, body: Vec<u8>, already_decoded: bool) -> std::result::Result<Vec<u8>, String> {
+  if already_decoded {
+    return Ok(body);
+  }
   match header_str(headers, "content-encoding").unwrap_or("identity") {
-    "identity" | "" => Ok(body.to_vec()),
+    "identity" | "" => Ok(body),
     "gzip" => {
-      let mut decoder = GzDecoder::new(body);
+      let mut decoder = GzDecoder::new(body.as_slice());
       let mut out = Vec::new();
       if let Err(e) = decoder.read_to_end(&mut out) {
-        return decode_raw_json_body(body).ok_or_else(|| format!("gzip decode failed: {e}"));
+        return decode_raw_json_body(&body).ok_or_else(|| format!("gzip decode failed: {e}"));
       }
       Ok(out)
     }
-    "zstd" => zstd::stream::decode_all(body)
-      .or_else(|e| decode_raw_json_body(body).ok_or_else(|| format!("zstd decode failed: {e}"))),
+    "zstd" => zstd::stream::decode_all(body.as_slice())
+      .or_else(|e| decode_raw_json_body(&body).ok_or_else(|| format!("zstd decode failed: {e}"))),
     other => Err(format!("unsupported content-encoding: {other}")),
   }
 }
@@ -1974,21 +2001,29 @@ mod tests {
   #[test]
   fn playback_requests_decodes_zstd_builds_tree_and_verifies_latest_head() {
     let dir = tempdir();
-    let requests_path = dir.join("2026-05-22.db");
+    let requests_path = dir.join("1970-01-01.db");
     let sessions_path = dir.join("sessions.db");
-    crate::requests::open_day_db(&requests_path).unwrap();
+    let mut writer = crate::requests::RequestEventHandler::new(dir.clone()).unwrap();
+    let endpoint = tokn_core::request_event::RequestEndpoint::from(tokn_core::provider::Endpoint::Responses);
+    writer.on_started("req-1", 0, 100, Some(&endpoint)).unwrap();
+    let mut headers = tokn_headers::HeaderMap::new();
+    headers.insert("Content-Encoding", "zstd");
+    headers.insert("X-Parent-Session-Id", "parent-session");
+    let json = serde_json::to_vec(&json!({
+      "instructions": "be useful",
+      "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]
+    }))
+    .unwrap();
+    let body = zstd::stream::encode_all(json.as_slice(), 0).unwrap().into();
+    writer
+      .on_extract("req-1", 0, "model", false, Some("sess-1"), None, None, &headers, &body)
+      .unwrap();
+    writer
+      .on_converted_body("req-1", 0, &sse_completed("hi").into())
+      .unwrap();
+    writer.on_completed("req-1", 0, 100).unwrap();
+    // An explicitly upgraded day may contain both referenced and inline bodies.
     let conn = Connection::open(&requests_path).unwrap();
-    insert_request_row(
-      &conn,
-      100,
-      "req-1",
-      "sess-1",
-      &json!({
-        "instructions": "be useful",
-        "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]
-      }),
-      sse_completed("hi"),
-    );
     insert_request_row(
       &conn,
       110,

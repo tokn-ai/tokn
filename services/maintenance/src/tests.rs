@@ -228,6 +228,44 @@ fn prunes_a_verified_alternate_archive_without_a_live_database() {
 }
 
 #[test]
+fn migrate_and_prune_keep_a_v8_snapshot_when_the_pack_has_v9_history() {
+  let dir = tempfile::tempdir().unwrap();
+  let db = write_packable_db(dir.path());
+  let today = date!(2026 - 05 - 11);
+  let preference = resolve_format(Some("pack.zst"));
+  assert_eq!(
+    archive_requests_once_with_events(dir.path(), today, 7, None, preference, None, None)
+      .unwrap()
+      .archived,
+    1
+  );
+  let keeper = IndexedArchiveFormat::Zstd.path(&db);
+  // Leave the request rows and headers byte-for-byte alike. Only the
+  // storage layout and the associated migration-history row differ.
+  rusqlite::Connection::open(&db)
+    .unwrap()
+    .execute_batch("DROP TABLE request_bodies; DROP TABLE body_objects; DELETE FROM schema_migrations WHERE version=9;")
+    .unwrap();
+  let snapshot = archive_path(&db, ArchiveFormat::Zstd);
+  encode_snapshot(
+    &mut StableFile::open(&db).unwrap(),
+    &mut File::create_new(&snapshot).unwrap(),
+    ArchiveFormat::Zstd,
+    &mut |_| Ok(()),
+  )
+  .unwrap();
+  let migrate = migrate_request_archives(dir.path(), Some("pack.zst"), true).unwrap();
+  assert!(matches!(migrate.entries[0].outcome, MigrationOutcome::Conflict { .. }));
+  let prune = prune_request_dbs_once_with_progress(dir.path(), today, 10, preference, true, &mut |_| {}).unwrap();
+  assert_eq!(prune.entries[0].outcome, PruneOutcome::ArchiveConflict);
+  assert!(matches!(
+    prune.archives[0].outcome,
+    ArchivePruneOutcome::Conflict { .. }
+  ));
+  assert!(db.exists() && snapshot.exists() && keeper.exists());
+}
+
+#[test]
 fn alternate_archive_conflict_retains_every_file_for_the_day() {
   let dir = tempfile::tempdir().unwrap();
   let db = write_packable_db(dir.path());

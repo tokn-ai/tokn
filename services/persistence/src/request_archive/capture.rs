@@ -15,7 +15,8 @@ use url::Url;
 
 use super::objects::{MAX_BODY_BYTES, MAX_OBJECTS};
 
-const SCHEMA_VERSION: i64 = 8;
+const PACK_METADATA_VERSION: u32 = 8;
+const LIVE_BODY_VERSION: u32 = 9;
 // Copy existing tables in their historical order to preserve SQLite page layout in packs.
 const V8_COPY_ORDER: [&str; 5] = [
   "schema_migrations",
@@ -43,7 +44,7 @@ impl Capture {
   }
 
   pub fn body_bytes(&self) -> u64 {
-    self.backing.as_deref().unwrap_or_default().len() as u64
+    self.bodies.iter().map(|body| body.bytes.len() as u64).sum()
   }
 }
 
@@ -111,7 +112,7 @@ pub(super) fn load(
     .execute_batch("PRAGMA trusted_schema = OFF;")
     .map_err(invalid_data)?;
   let main = snapshot_db.transaction().map_err(invalid_data)?;
-  initialize_snapshot(&main).map_err(invalid_data)?;
+  initialize_snapshot(&main, PACK_METADATA_VERSION).map_err(invalid_data)?;
   main.commit().map_err(invalid_data)?;
   match snapshot_db.execute("ATTACH DATABASE ?1 AS source", [uri.as_str()]) {
     Ok(_) => {}
@@ -120,32 +121,47 @@ pub(super) fn load(
   }
   source.revalidate()?;
   let tx = snapshot_db.transaction().map_err(invalid_data)?;
-  if schema(&tx, "source").map_err(invalid_data)? != schema(&tx, "main").map_err(invalid_data)? {
+  let Some(version) = source_version(&tx).map_err(invalid_data)? else {
     return Ok(None);
-  }
-  let version: Option<i64> = tx
-    .query_row("SELECT max(version) FROM source.schema_migrations", [], |row| {
-      row.get(0)
-    })
-    .map_err(invalid_data)?;
-  if version != Some(SCHEMA_VERSION) {
-    return Ok(None);
-  }
+  };
+  let has_live_bodies = version == LIVE_BODY_VERSION;
   for name in ["application_id", "user_version"] {
     let value: i64 = tx
       .pragma_query_value(Some("source"), name, |row| row.get(0))
       .map_err(invalid_data)?;
     tx.pragma_update(Some("main"), name, value).map_err(invalid_data)?;
   }
-  let tables = snapshot_tables(&tx, "source").map_err(invalid_data)?;
+  // The pack has its own object stream and per-slot index. Only the metadata
+  // tables belong in its embedded SQLite database, including the complete
+  // migration history of the source day.
+  let tables = snapshot_tables(&tx, "main").map_err(invalid_data)?;
   on_capture(CaptureProgress::Started {
-    tasks: (tables.len() + FIELDS.len() + 1) as u64,
+    tasks: (tables.len() + FIELDS.len() + 1 + usize::from(has_live_bodies)) as u64,
   });
+  if has_live_bodies {
+    // The logical projection below walks indexed references. Check those
+    // indexes against the source tables before using them for archival.
+    let integrity: String = tx
+      .query_row("PRAGMA source.integrity_check(1)", [], |row| row.get(0))
+      .map_err(invalid_data)?;
+    if integrity != "ok" {
+      return Err(invalid_data("live request database failed SQLite integrity validation"));
+    }
+  }
   copy_snapshot_tables(&tx, tables, progress, on_capture)?;
   let mut spool = Spool::new()?;
-  let Some(bodies) = read_bodies(&tx, &mut spool, progress, on_capture)? else {
+  let Some(mut bodies) = read_bodies(&tx, &mut spool, progress, on_capture)? else {
     return Ok(None);
   };
+  if has_live_bodies {
+    if !read_live_bodies(&tx, &mut spool, &mut bodies, progress, on_capture)? {
+      return Ok(None);
+    }
+    on_capture(CaptureProgress::TaskFinished);
+  }
+  bodies.sort_unstable_by(|(a, left), (b, right)| {
+    (a.is_none(), a, &left.request_id, left.slot).cmp(&(b.is_none(), b, &right.request_id, right.slot))
+  });
   let (candidate_ranges, candidate_indices) = find_session_candidates(&tx, &bodies, progress)?;
   progress(0)?;
   tx.commit().map_err(invalid_data)?;
@@ -192,17 +208,33 @@ fn check_sidecars(path: &Path) -> io::Result<()> {
   Ok(())
 }
 
-fn initialize_snapshot(conn: &Connection) -> rusqlite::Result<()> {
+fn initialize_snapshot(conn: &Connection, version: u32) -> rusqlite::Result<()> {
   crate::migrate::ensure_schema_table(conn)?;
-  // The packed body fields are tied to the v8 request schema. The forward-only
-  // migration history lets newer readers keep recognizing it.
   for migration in crate::requests::MIGRATIONS
     .iter()
-    .take_while(|migration| i64::from(migration.version) <= SCHEMA_VERSION)
+    .take_while(|migration| migration.version <= version)
   {
     conn.execute_batch(migration.sql)?;
   }
   Ok(())
+}
+
+fn source_version(conn: &Connection) -> rusqlite::Result<Option<u32>> {
+  let actual = schema(conn, "source")?;
+  let expected_version = if actual == schema(conn, "main")? {
+    PACK_METADATA_VERSION
+  } else {
+    let expected = Connection::open_in_memory()?;
+    initialize_snapshot(&expected, LIVE_BODY_VERSION)?;
+    if actual != schema(&expected, "main")? {
+      return Ok(None);
+    }
+    LIVE_BODY_VERSION
+  };
+  let version: Option<i64> = conn.query_row("SELECT max(version) FROM source.schema_migrations", [], |row| {
+    row.get(0)
+  })?;
+  Ok((version == Some(i64::from(expected_version))).then_some(expected_version))
 }
 
 pub(super) fn has_snapshot_schema_with(
@@ -211,7 +243,7 @@ pub(super) fn has_snapshot_schema_with(
   extra_schema: &str,
 ) -> rusqlite::Result<bool> {
   let expected = Connection::open_in_memory()?;
-  initialize_snapshot(&expected)?;
+  initialize_snapshot(&expected, PACK_METADATA_VERSION)?;
   expected.execute_batch(extra_schema)?;
   Ok(schema(conn, database)? == schema(&expected, "main")?)
 }
@@ -372,10 +404,94 @@ fn read_bodies(
     }
     on_capture(CaptureProgress::TaskFinished);
   }
-  bodies.sort_unstable_by(|(a, left), (b, right)| {
-    (a.is_none(), a, &left.request_id, left.slot).cmp(&(b.is_none(), b, &right.request_id, right.slot))
-  });
   Ok(Some(bodies))
+}
+
+/// Reconstruct each live object once and reuse its spooled bytes across captures.
+/// HTTP decoding already happened at write time. The flags here describe each
+/// original capture even when several slots share one content hash.
+fn read_live_bodies(
+  conn: &Connection,
+  spool: &mut Spool,
+  bodies: &mut Vec<OrderedBody>,
+  progress: &mut impl FnMut(u64) -> io::Result<()>,
+  on_capture: &mut impl FnMut(CaptureProgress),
+) -> io::Result<bool> {
+  // Live recording can accept a larger body than the indexed pack supports.
+  // Let maintenance fall back to a whole SQLite snapshot before loading it.
+  let oversized: bool = conn
+    .query_row(
+      "SELECT EXISTS(SELECT 1 FROM source.body_objects WHERE size > ?1 OR length(payload) > ?1)",
+      [MAX_BODY_BYTES as i64],
+      |row| row.get(0),
+    )
+    .map_err(invalid_data)?;
+  if oversized {
+    return Ok(false);
+  }
+  let mut offsets = HashMap::<[u8; 32], Range<usize>>::new();
+  let mut stmt = conn
+    .prepare(
+      "SELECT c.rowid, b.request_id, b.slot, b.body_hash, b.flags,
+         CASE b.slot
+           WHEN 0 THEN d.request_id IS NOT NULL AND d.inbound_req_body IS NULL
+           WHEN 1 THEN u.request_id IS NOT NULL AND u.outbound_req_body IS NULL
+           WHEN 2 THEN u.request_id IS NOT NULL AND u.outbound_resp_body IS NULL
+           WHEN 3 THEN d.request_id IS NOT NULL AND d.inbound_resp_body IS NULL
+           ELSE 0
+         END
+       FROM source.request_bodies b
+       LEFT JOIN source.request_connection c ON c.request_id = b.request_id
+       LEFT JOIN source.request_downstream d ON d.request_id = b.request_id
+       LEFT JOIN source.request_upstream u ON u.request_id = b.request_id",
+    )
+    .map_err(invalid_data)?;
+  let mut rows = stmt.query([]).map_err(invalid_data)?;
+  while let Some(row) = rows.next().map_err(invalid_data)? {
+    progress(0)?;
+    let Some(rowid) = row.get::<_, Option<i64>>(0).map_err(invalid_data)? else {
+      return Ok(false);
+    };
+    let request_id: &str = row.get_ref(1).map_err(invalid_data)?.as_str().map_err(invalid_data)?;
+    let slot: u8 = row.get(2).map_err(invalid_data)?;
+    let hash: [u8; 32] = row.get(3).map_err(invalid_data)?;
+    let flags: u8 = row.get(4).map_err(invalid_data)?;
+    let has_exclusive_slot: bool = row.get(5).map_err(invalid_data)?;
+    if !has_exclusive_slot
+      || flags & !(super::BODY_IS_DECODED | super::BODY_IS_TEXT) != 0
+      || bodies.len() >= MAX_OBJECTS
+      || request_id.len() > MAX_REQUEST_ID_BYTES
+    {
+      return Ok(false);
+    }
+    let bytes = match offsets.entry(hash) {
+      std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+      std::collections::hash_map::Entry::Vacant(entry) => {
+        // The attached immutable source is the only database on this
+        // connection with a body_objects table.
+        let bytes = crate::requests::bodies::read_object(conn, &hash).map_err(invalid_data)?;
+        let Some(range) = spool.append(&bytes)? else {
+          return Ok(false);
+        };
+        progress(bytes.len() as u64)?;
+        on_capture(CaptureProgress::OutputBytes(bytes.len() as u64));
+        entry.insert(range).clone()
+      }
+    };
+    bodies.push((
+      Some(rowid),
+      Body {
+        request_id: request_id.to_owned(),
+        slot,
+        flags,
+        bytes,
+      },
+    ));
+  }
+  // A replaced capture may still be a base for another object. Every live
+  // object must belong to the closure of the verified capture references.
+  // Otherwise exporting just those captures would silently discard a payload.
+  crate::requests::bodies::all_objects_reachable(conn, "source").map_err(invalid_data)
 }
 
 type SessionCandidates = (Vec<Range<usize>>, Vec<usize>);
@@ -499,7 +615,7 @@ fn rows_match(
   }
 }
 
-fn decode(headers: &[u8], wire: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode(headers: &[u8], wire: &[u8]) -> Option<Vec<u8>> {
   let map = serde_json::from_slice::<serde_json::Map<String, Value>>(headers).ok()?;
   let mut encoding = None;
   let mut length = None;
@@ -544,6 +660,57 @@ fn bounded_decode(reader: impl Read) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn shared_live_delta_base_is_verified_even_after_its_original_slots_are_gone() -> anyhow::Result<()> {
+    use crate::request_archive::encode_body_delta;
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir()?;
+    let day = directory.path().join("day.db");
+    let db = crate::requests::open_day_db(&day)?;
+    let base = "common request prefix ".repeat(100);
+    let hash: [u8; 32] = Sha256::digest(base.as_bytes()).into();
+    db.execute(
+      "INSERT INTO body_objects(hash, depth, size, payload) VALUES(?1, 0, ?2, ?3)",
+      (&hash, base.len() as i64, base.as_bytes()),
+    )?;
+    for id in ["left", "right"] {
+      let bytes = format!("{base}{id}");
+      let child: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+      let delta = encode_body_delta(base.as_bytes(), bytes.as_bytes())?.unwrap();
+      db.execute(
+        "INSERT INTO body_objects(hash, base, depth, size, payload) VALUES(?1, ?2, 1, ?3, ?4)",
+        (&child, &hash, bytes.len() as i64, delta),
+      )?;
+      db.execute("INSERT INTO request_connection(request_id, ts) VALUES(?1, 0)", [id])?;
+      db.execute("INSERT INTO request_downstream(request_id) VALUES(?1)", [id])?;
+      db.execute("INSERT INTO request_bodies VALUES(?1, 0, ?2, 0)", (id, &child))?;
+    }
+    let source = StableFile::open(&day)?;
+    let capture = load(&source, &mut |_| Ok(()), &mut |_| {})?.unwrap();
+    assert_eq!(capture.bodies.len(), 2);
+    for body in &capture.bodies {
+      assert_eq!(capture.bytes(body), format!("{base}{}", body.request_id).as_bytes());
+    }
+    // A capture outside the indexed format limits takes the full-snapshot
+    // fallback before allocation or delta reconstruction.
+    db.execute(
+      "UPDATE body_objects SET size=size+?1 WHERE depth=1",
+      [MAX_BODY_BYTES as i64],
+    )?;
+    assert!(load(&source, &mut |_| Ok(()), &mut |_| {})?.is_none());
+    db.execute(
+      "UPDATE body_objects SET size=size-?1 WHERE depth=1",
+      [MAX_BODY_BYTES as i64],
+    )?;
+    db.execute("UPDATE body_objects SET depth=2 WHERE base IS NOT NULL", [])?;
+    assert!(load(&source, &mut |_| Ok(()), &mut |_| {}).is_err());
+    db.execute("UPDATE body_objects SET depth=1 WHERE base IS NOT NULL", [])?;
+    db.execute("UPDATE body_objects SET payload=zeroblob(size) WHERE base IS NULL", [])?;
+    assert!(load(&source, &mut |_| Ok(()), &mut |_| {}).is_err());
+    Ok(())
+  }
 
   #[test]
   fn copies_new_tables_and_columns_without_copying_request_bodies() {

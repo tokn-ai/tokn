@@ -1,4 +1,5 @@
 use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tokn_persistence::request_files::{RequestDayLock, RequestMaintenanceLock};
@@ -76,6 +77,199 @@ fn count(path: &Path, table: &str) -> i64 {
     .unwrap()
     .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
     .unwrap()
+}
+
+fn use_inline_schema(conn: &Connection) {
+  conn
+    .execute_batch(
+      "DROP TABLE request_bodies;
+     DROP TABLE body_objects;
+     DELETE FROM schema_migrations WHERE version=9;",
+    )
+    .unwrap();
+}
+
+fn add_captured_bodies(conn: &Connection) {
+  let hash: [u8; 32] = Sha256::digest(b"hello").into();
+  conn
+    .execute(
+      "INSERT INTO body_objects VALUES (?1,NULL,0,5,?2)",
+      params![hash, b"hello"],
+    )
+    .unwrap();
+  conn.execute("INSERT INTO request_downstream(request_id,inbound_req_headers,inbound_resp_headers) VALUES ('trial-request',?1,?1)",
+    [br#"{"content-encoding":"gzip"}"#.as_slice()]).unwrap();
+  conn
+    .execute(
+      "INSERT INTO request_bodies VALUES ('trial-request',0,?1,1),('trial-request',3,?1,0)",
+      [hash],
+    )
+    .unwrap();
+}
+
+#[test]
+fn import_keeps_decode_flags_and_upgrades_an_inline_destination_transactionally() {
+  let fixture = Fixture::new();
+  add_captured_bodies(&Connection::open(fixture.source.join("requests").join(DAY)).unwrap());
+  let target = open_day_db(&fixture.day()).unwrap();
+  use_inline_schema(&target);
+  target
+    .execute_batch(
+      "INSERT INTO request_connection(request_id,ts) VALUES ('old',1);
+     INSERT INTO request_upstream(request_id,outbound_req_body) VALUES ('old',x'01');",
+    )
+    .unwrap();
+  import_history(&fixture.source, &fixture.destination, false).unwrap();
+  assert!(!tokn_persistence::requests::bodies::has_body_store(&target).unwrap());
+  let report = import_history(&fixture.source, &fixture.destination, true).unwrap();
+  assert!(tokn_persistence::requests::bodies::has_body_store(&target).unwrap());
+  assert_eq!(
+    tokn_persistence::requests::bodies::read(&target, "trial-request", 0).unwrap(),
+    Some((b"hello".to_vec(), 1))
+  );
+  assert_eq!(
+    tokn_persistence::requests::bodies::read(&target, "trial-request", 3).unwrap(),
+    Some((b"hello".to_vec(), 0))
+  );
+  let old: Vec<u8> = target
+    .query_row(
+      "SELECT outbound_req_body FROM request_upstream WHERE request_id='old'",
+      [],
+      |r| r.get(0),
+    )
+    .unwrap();
+  assert_eq!(old, vec![1]);
+  let again = import_history(&fixture.source, &fixture.destination, true).unwrap();
+  assert_eq!(again.identical_skipped_total, report.inserted_total);
+  target
+    .execute("UPDATE request_bodies SET flags=0 WHERE slot=0", [])
+    .unwrap();
+  assert!(fixture.error(true).contains("Nonidentical collision"));
+}
+
+#[test]
+fn imports_inline_source_rows_into_both_generations() {
+  for new_layout in [true, false] {
+    let fixture = Fixture::new();
+    let source = Connection::open(fixture.source.join("requests").join(DAY)).unwrap();
+    use_inline_schema(&source);
+    source
+      .execute(
+        "INSERT INTO request_downstream(request_id,inbound_req_body) VALUES ('trial-request',?1)",
+        [b"hello"],
+      )
+      .unwrap();
+    let target = open_day_db(&fixture.day()).unwrap();
+    if !new_layout {
+      use_inline_schema(&target);
+    }
+    let report = import_history(&fixture.source, &fixture.destination, true).unwrap();
+    let again = import_history(&fixture.source, &fixture.destination, false).unwrap();
+    assert_eq!(again.identical_skipped_total, report.inserted_total);
+    let bytes: Vec<u8> = target
+      .query_row("SELECT inbound_req_body FROM request_downstream", [], |r| r.get(0))
+      .unwrap();
+    assert_eq!(bytes, b"hello");
+    assert_eq!(
+      tokn_persistence::requests::bodies::has_body_store(&target).unwrap(),
+      new_layout
+    );
+  }
+}
+
+#[test]
+fn inconsistent_body_references_and_damaged_objects_abort_import() {
+  for statement in [
+    "UPDATE request_downstream SET inbound_req_body=x'00';",
+    "UPDATE body_objects SET payload=x'0000000000';",
+    "DELETE FROM request_bodies;",
+  ] {
+    let fixture = Fixture::new();
+    let source = Connection::open(fixture.source.join("requests").join(DAY)).unwrap();
+    add_captured_bodies(&source);
+    source.execute_batch(statement).unwrap();
+    assert!(import_history(&fixture.source, &fixture.destination, true).is_err());
+    assert_no_imported_history(&fixture);
+  }
+}
+
+#[test]
+fn overlapping_body_chains_keep_target_objects_and_resolve_new_dependents() -> anyhow::Result<()> {
+  // The fixture deltas copy the entire base, then append the last byte.
+  fn put(conn: &Connection, bytes: &[u8], base_depth: Option<u8>) -> rusqlite::Result<[u8; 32]> {
+    let hash: [u8; 32] = Sha256::digest(bytes).into();
+    let (base, depth, payload) = if let Some(parent_depth) = base_depth {
+      let parent = &bytes[..bytes.len() - 1];
+      let base = <[u8; 32]>::from(Sha256::digest(parent));
+      let mut patch = 2u32.to_le_bytes().to_vec();
+      patch.push(0);
+      patch.extend(0u32.to_le_bytes());
+      patch.extend((parent.len() as u32).to_le_bytes());
+      patch.push(1);
+      patch.extend(1u32.to_le_bytes());
+      patch.push(bytes[bytes.len() - 1]);
+      (Some(base), parent_depth + 1, patch)
+    } else {
+      (None, 0, bytes.to_vec())
+    };
+    conn.execute(
+      "INSERT INTO body_objects VALUES (?1,?2,?3,?4,?5)",
+      params![hash, base, depth, bytes.len() as i64, payload],
+    )?;
+    Ok(hash)
+  }
+
+  for target_has_deeper_base in [true, false] {
+    let fixture = Fixture::new();
+    let source = Connection::open(fixture.source.join("requests").join(DAY))?;
+    let target = open_day_db(&fixture.day())?;
+    let mut content = vec![b'x'; 256];
+    let (delta_db, full_db) = if target_has_deeper_base {
+      (&target, &source)
+    } else {
+      (&source, &target)
+    };
+    let x = put(delta_db, &content, None)?;
+    content.push(b'p');
+    let p = put(delta_db, &content, Some(0))?;
+    put(full_db, &content, None)?;
+    target.execute_batch(
+      "INSERT INTO request_connection(request_id,ts) VALUES ('host',1);
+      INSERT INTO request_downstream(request_id) VALUES ('host')",
+    )?;
+    target.execute("INSERT INTO request_bodies VALUES ('host',0,?1,0)", [p])?;
+    content.push(b'q');
+    let q = put(&source, &content, Some(u8::from(!target_has_deeper_base)))?;
+    source.execute(
+      "INSERT INTO request_downstream(request_id) VALUES ('trial-request')",
+      [],
+    )?;
+    source.execute("INSERT INTO request_bodies VALUES ('trial-request',0,?1,1)", [q])?;
+
+    import_history(&fixture.source, &fixture.destination, true)?;
+    let representation = |hash: [u8; 32]| {
+      target.query_row("SELECT base, depth FROM body_objects WHERE hash=?1", [hash], |r| {
+        Ok((r.get::<_, Option<[u8; 32]>>(0)?, r.get::<_, u8>(1)?))
+      })
+    };
+    if target_has_deeper_base {
+      assert_eq!(representation(p)?, (Some(x), 1));
+      assert_eq!(representation(q)?, (None, 0));
+    } else {
+      assert_eq!(representation(p)?, (None, 0));
+      assert_eq!(representation(q)?, (Some(p), 1));
+      assert_eq!(count(&fixture.day(), "body_objects"), 2);
+    }
+    assert_eq!(
+      tokn_persistence::requests::bodies::read(&target, "trial-request", 0)?,
+      Some((content, 1))
+    );
+    assert_eq!(
+      import_history(&fixture.source, &fixture.destination, true)?.inserted_total,
+      0
+    );
+  }
+  Ok(())
 }
 
 #[test]
