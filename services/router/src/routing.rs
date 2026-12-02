@@ -69,7 +69,7 @@ pub struct AbTestStatus {
   pub rollout_policy: Option<RolloutPolicy>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerState {
   Current,
@@ -78,7 +78,7 @@ pub enum WorkerState {
   Exiting,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WorkerStatus {
   pub worker_id: String,
   pub version: Option<String>,

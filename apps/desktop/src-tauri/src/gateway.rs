@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
   collections::VecDeque,
   net::SocketAddr,
@@ -57,6 +57,30 @@ pub struct GatewayStatus {
   pub address: String,
   pub pid: Option<u32>,
   pub last_error: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct GatewayRuntime {
+  pub frontend_pid: u32,
+  pub main_worker_id: Option<String>,
+  pub workers: Vec<WorkerRuntime>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct WorkerRuntime {
+  pub worker_id: String,
+  pub version: Option<String>,
+  pub state: WorkerState,
+  pub weight: u32,
+  pub in_flight: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerState {
+  Current,
+  Stale,
+  Exiting,
 }
 
 fn client() -> Result<reqwest::Client> {
@@ -183,41 +207,37 @@ pub fn executable() -> Result<PathBuf> {
   Ok(path)
 }
 
-pub async fn reload(address: SocketAddr) -> Result<String> {
-  let response = client()?
-    .post(format!("http://{address}/admin/config/reload"))
-    .header("x-tokn-admin", "reload")
-    .timeout(Duration::from_secs(30))
-    .send()
-    .await?;
-  let status = response.status();
-  if status == reqwest::StatusCode::NOT_FOUND {
-    bail!(
-      "Saved on disk. Local reload is unavailable on this gateway (404). Use its process manager to apply the changes."
-    );
+// Use the sidecar's private control client so Desktop can keep linking the
+// supervision-only gateway library.
+async fn run_control(mut command: Command, config_path: PathBuf, subcommand: &str) -> Result<String> {
+  let output = command
+    .arg("--config")
+    .arg(config_path)
+    .arg(subcommand)
+    .kill_on_drop(true)
+    .output()
+    .await
+    .with_context(|| format!("Running bundled gateway {subcommand}"))?;
+  if !output.status.success() {
+    let error = String::from_utf8_lossy(&output.stderr);
+    let message = error.trim();
+    if message.is_empty() {
+      bail!("Gateway {subcommand} ended with {}", output.status);
+    }
+    bail!("{}", message.strip_prefix("error: ").unwrap_or(message));
   }
-  let body = response.text().await?;
-  if status != reqwest::StatusCode::OK {
-    bail!("Saved on disk, but gateway reload returned {status}: {body}");
-  }
-  confirmed_reload(&body)
+  Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn confirmed_reload(body: &str) -> Result<String> {
-  #[derive(serde::Deserialize)]
-  struct ReloadReport {
-    status: String,
-    generation: std::num::NonZeroU64,
-  }
+pub async fn reload(command: Command, config_path: PathBuf) -> Result<String> {
+  let report = run_control(command, config_path, "reload").await?;
+  anyhow::ensure!(!report.is_empty(), "Gateway did not confirm its active configuration");
+  Ok(report)
+}
 
-  let report = serde_json::from_str::<ReloadReport>(body)
-    .ok()
-    .filter(|report| report.status == "reloaded")
-    .context("Saved on disk. The gateway did not confirm an active configuration generation.")?;
-  Ok(format!(
-    "Gateway reloaded. Configuration generation {} is active.",
-    report.generation
-  ))
+pub async fn runtime_status(command: Command, config_path: PathBuf) -> Result<Option<GatewayRuntime>> {
+  let json = run_control(command, config_path, "runtime-status").await?;
+  serde_json::from_str(&json).context("Reading the gateway status response")
 }
 
 pub fn monitor(app: tauri::AppHandle) {

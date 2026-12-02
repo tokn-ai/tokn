@@ -7,6 +7,32 @@ export interface GatewayStatus {
   pid: number | null;
   last_error: string | null;
 }
+export interface GatewayConfiguration {
+  config_path: string;
+  listeners: GatewayListener[];
+}
+export interface GatewayListener {
+  id: string;
+  kind: "llm_api" | "forward_proxy";
+  address: string;
+  client_auth: "none" | "local_keys" | null;
+}
+export interface GatewayRuntime {
+  frontend_pid: number;
+  main_worker_id: string | null;
+  workers: GatewayWorker[];
+}
+export interface GatewayWorker {
+  worker_id: string;
+  version: string | null;
+  state: "current" | "stale" | "exiting";
+  weight: number;
+  in_flight: number;
+}
+export interface DailyActivity {
+  day: string;
+  requests: number;
+}
 export interface RoutingDocument {
   config_path: string;
   revision: string;

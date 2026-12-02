@@ -1,28 +1,21 @@
-import { useCallback, useEffect, useState } from "react";
-import {
-  Activity,
-  ArrowUpRight,
-  ChevronRight,
-  GitBranch,
-  LayoutDashboard,
-  Radio,
-  Server,
-  ShieldCheck,
-} from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Overview } from "../pages/Overview";
 import { Accounts } from "../pages/Accounts";
 import { Routing } from "../pages/Routing";
-import { Inspect } from "../pages/Inspect";
-import { useGateway } from "../lib/gateway";
+import { Gateway } from "../pages/Gateway";
+import { GatewayProvider } from "../lib/gateway";
 import { ThemePicker } from "./ThemePicker";
 
-type PageId = "overview" | "inspect" | "accounts" | "routing";
+type PageId = "overview" | "inspect" | "gateway" | "accounts" | "routing";
+
+const Inspect = lazy(() => import("../pages/Inspect"));
 
 const pages = [
-  { id: "overview", title: "Overview", icon: LayoutDashboard },
-  { id: "inspect", title: "Activity", icon: Activity },
-  { id: "accounts", title: "Accounts", icon: ShieldCheck },
-  { id: "routing", title: "Routing", icon: GitBranch },
+  { id: "overview", title: "Home" },
+  { id: "inspect", title: "Activity" },
+  { id: "gateway", title: "Gateway" },
+  { id: "accounts", title: "Accounts" },
+  { id: "routing", title: "Routing" },
 ] as const;
 
 function initialPage(): PageId {
@@ -48,14 +41,30 @@ function initialPage(): PageId {
 
 export function AppShell() {
   const [active, setActive] = useState<PageId>(initialPage);
-  const [visited, setVisited] = useState<Set<PageId>>(
-    () => new Set([initialPage()]),
-  );
-  const gateway = useGateway();
+  const [visited, setVisited] = useState<Set<PageId>>(() => new Set([active]));
   const navigate = useCallback((page: PageId) => {
-    setVisited((previous) => new Set([...previous, page]));
+    setVisited((previous) =>
+      previous.has(page) ? previous : new Set([...previous, page]),
+    );
     setActive(page);
   }, []);
+
+  const openDay = useCallback(
+    (day: string) => {
+      const url = new URL(window.location.href);
+      const timezone = url.searchParams.get("timezone");
+      url.search = new URLSearchParams({ day }).toString();
+      if (timezone) url.searchParams.set("timezone", timezone);
+      if (url.href !== window.location.href) {
+        window.history.pushState(null, "", url);
+        // An already mounted inspector uses the same restore path as Back.
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }
+      navigate("inspect");
+      document.getElementById("page-content")?.focus();
+    },
+    [navigate],
+  );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -88,112 +97,78 @@ export function AppShell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [navigate]);
 
-  const state = gateway.error
-    ? "unavailable"
-    : (gateway.data?.state ?? "checking");
-  const state_label =
-    (
-      {
-        running: "Gateway online",
-        starting: "Starting gateway",
-        stopped: "Gateway stopped",
-        unavailable: "Gateway unavailable",
-        checking: "Checking gateway",
-      } as Record<string, string>
-    )[state] ?? state;
-  const title = pages.find((page) => page.id === active)!.title;
-
   return (
     <div className="app-shell">
       <a className="skip-link" href="#page-content">
         Skip to content
       </a>
-      <aside className="app-sidebar">
-        <button
-          className="app-brand"
-          onClick={() => navigate("overview")}
-          aria-label="Tokn overview"
-        >
+      <header className="window-toolbar" data-tauri-drag-region>
+        <div className="app-brand" data-tauri-drag-region>
           <span className="brand-symbol" aria-hidden="true">
             <span />
             <span />
             <span />
           </span>
-          <span className="brand-wordmark">
-            tokn<span>Local gateway</span>
-          </span>
-        </button>
-        <div className="sidebar-section-label">WORKSPACE</div>
-        <nav className="main-navigation" aria-label="Main navigation">
-          {pages.map((page, index) => (
-            <button
-              key={page.id}
-              className={active === page.id ? "active" : ""}
-              onClick={() => navigate(page.id)}
-              aria-current={active === page.id ? "page" : undefined}
-              aria-label={page.title}
-              title={`${page.title} · ⌘ / Ctrl ${index + 1}`}
-            >
-              <page.icon size={17} strokeWidth={1.7} />
-              <span>{page.title}</span>
-              <span className="nav-shortcut" aria-hidden="true">
-                {index + 1}
-              </span>
-            </button>
-          ))}
-        </nav>
-        <div className="sidebar-bottom">
-          <button
-            className="sidebar-instance"
-            onClick={() => navigate("overview")}
-            aria-label={`${state_label}. Open overview`}
-          >
-            <span className={`status-dot ${state}`} />
-            <span>
-              <strong>{state_label}</strong>
-              <small>{gateway.data?.address || "On this device"}</small>
-            </span>
-            <ArrowUpRight size={14} />
-          </button>
-          <ThemePicker />
-          <div className="sidebar-footnote">
-            <Server size={12} /> Your machine. Your models.
-          </div>
+          <span className="brand-wordmark">Tokn</span>
         </div>
-      </aside>
-      <div className="app-workspace">
-        <header className="workspace-bar">
-          <div className="workspace-breadcrumb">
-            <span>Workspace</span>
-            <ChevronRight size={13} />
-            <strong>{title}</strong>
-          </div>
-          <span className="workspace-local">
-            <Radio size={13} /> Local
-          </span>
-        </header>
-        <main
-          id="page-content"
-          className={`page-content ${active === "inspect" ? "page-content-inspect" : ""}`}
-          tabIndex={-1}
-        >
-          {pages.map(
-            (page) =>
-              visited.has(page.id) && (
-                <div
-                  key={page.id}
-                  className="page-view"
-                  hidden={active !== page.id}
-                >
-                  {page.id === "overview" && <Overview onNavigate={navigate} />}
+        <div className="window-actions">
+          <ThemePicker />
+        </div>
+      </header>
+      <nav className="main-navigation" aria-label="Main navigation">
+        {pages.map((page, index) => (
+          <button
+            key={page.id}
+            type="button"
+            onClick={() => navigate(page.id)}
+            aria-current={active === page.id ? "page" : undefined}
+            aria-keyshortcuts={`Meta+${index + 1} Control+${index + 1}`}
+            title={`${page.title} (⌘${index + 1} or Ctrl+${index + 1})`}
+          >
+            {page.title}
+          </button>
+        ))}
+      </nav>
+      <main id="page-content" className="app-workspace" tabIndex={-1}>
+        {pages.map(
+          (page) =>
+            visited.has(page.id) && (
+              <div
+                key={page.id}
+                className={
+                  page.id === "inspect"
+                    ? "page-view page-view-inspect"
+                    : "page-view"
+                }
+                hidden={active !== page.id}
+              >
+                <div className="page-content">
+                  {page.id === "overview" && (
+                    <Overview onNavigate={navigate} onOpenDay={openDay} />
+                  )}
+                  {page.id === "gateway" && (
+                    <GatewayProvider>
+                      <Gateway active={active === "gateway"} />
+                    </GatewayProvider>
+                  )}
                   {page.id === "accounts" && <Accounts />}
                   {page.id === "routing" && <Routing />}
-                  {page.id === "inspect" && <Inspect />}
+                  {page.id === "inspect" && (
+                    <Suspense
+                      fallback={
+                        <p className="page-loading" role="status">
+                          Loading activity…
+                        </p>
+                      }
+                    >
+                      <Inspect />
+                    </Suspense>
+                  )}
                 </div>
-              ),
-          )}
-        </main>
-      </div>
+              </div>
+            ),
+        )}
+      </main>
     </div>
   );
 }

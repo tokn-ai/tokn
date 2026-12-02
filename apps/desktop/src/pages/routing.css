@@ -7,27 +7,8 @@
   justify-content: flex-end;
 }
 
-.routing-draft-notice {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 12px 16px;
-  margin-bottom: 18px;
-  border: 1px solid var(--ui-border);
-  border-radius: 9px;
-  background: var(--ui-surface-raised);
-  color: var(--ui-muted);
-  font-size: 12px;
-}
-
-.routing-draft-notice button {
-  flex-shrink: 0;
-  font-size: 12px;
-}
-
 .routing-overview-unavailable {
-  padding: 28px;
+  padding: 22px;
   border: 1px solid var(--ui-border);
   border-radius: 12px;
   background: var(--ui-surface);
@@ -51,47 +32,36 @@
 }
 
 .routing-refresh {
-  white-space: nowrap;
+  padding-inline: 9px;
 }
 
-.routing-feedback,
 .routing-overlay {
-  display: flex;
-  align-items: flex-start;
-  gap: 11px;
-  padding: 15px 17px;
-  margin-bottom: 20px;
-  border: 1px solid var(--ui-border);
-  border-radius: 10px;
-  color: var(--ui-accent);
-  background: var(--ui-accent-surface);
+  margin-bottom: 14px;
+  padding: 8px 12px;
+  border: 1px solid var(--ui-warning-border);
+  border-radius: 8px;
+  color: var(--ui-warning);
+  background: var(--ui-warning-surface);
   font-size: 12px;
-  line-height: 1.65;
-}
-
-.routing-feedback > svg,
-.routing-overlay > svg {
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-
-.routing-overlay {
-  color: var(--ui-text);
-  background: var(--ui-surface);
 }
 
 .routing-overlay p {
-  margin: 5px 0 7px;
+  margin: 10px 0 5px;
   color: var(--ui-muted);
 }
 
 .routing-overlay summary {
   cursor: pointer;
-  color: var(--ui-accent);
+  width: fit-content;
+}
+
+.routing-overlay summary > svg {
+  vertical-align: -3px;
+  margin-inline: 4px;
 }
 
 .routing-overlay ul {
-  margin: 10px 0 0;
+  margin: 6px 0 0;
   padding-left: 18px;
   overflow-wrap: anywhere;
 }
@@ -109,7 +79,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 17px 20px;
+  padding: 10px 15px;
 }
 
 .routing-editor-header {
@@ -154,7 +124,7 @@
 
 .routing-editor-body {
   display: grid;
-  grid-template-columns: 52px minmax(0, 1fr);
+  grid-template-columns: 44px minmax(0, 1fr);
 }
 
 .routing-gutter {
@@ -194,8 +164,8 @@
   display: block;
   width: 100%;
   min-width: 0;
-  height: clamp(350px, 49vh, 560px);
-  min-height: 300px;
+  height: clamp(220px, 48dvh, 560px);
+  min-height: 220px;
   border: 0;
   border-radius: 0;
   outline: none;
@@ -221,9 +191,9 @@
 
 .routing-editor-footer {
   border-top: 1px solid var(--ui-border);
-  padding: 11px 18px;
+  padding: 8px 15px;
   color: var(--ui-muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .routing-editor-footer > :last-child {
@@ -232,7 +202,7 @@
 }
 
 .routing-path {
-  margin: 12px 3px 22px;
+  margin: 7px 3px 12px;
   overflow-wrap: anywhere;
   color: var(--ui-muted);
   font:
@@ -246,7 +216,7 @@
   border: 1px solid var(--ui-border);
   border-radius: 10px;
   background: var(--ui-surface);
-  margin: 20px 0 26px;
+  margin: 12px 0 18px;
 }
 
 .routing-guide > summary {
@@ -254,7 +224,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 16px 18px;
+  padding: 11px 14px;
   cursor: pointer;
   list-style: none;
   color: var(--ui-muted);
@@ -309,33 +279,26 @@
   line-height: 1.7;
 }
 
-.routing-guide-content p {
-  margin: 19px 0 0;
-  padding-top: 16px;
-  border-top: 1px solid var(--ui-border);
-}
-
 .routing-save-bar {
-  position: sticky;
-  bottom: 20px;
-  z-index: 2;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 20px;
-  padding: 18px 20px;
-  margin-top: 24px;
+  gap: 8px 14px;
+  padding: 8px 10px 8px 14px;
+  margin-bottom: 14px;
   border: 1px solid var(--ui-border);
-  border-radius: 12px;
+  border-radius: 9px;
   background: var(--ui-surface);
-  box-shadow: 0 5px 24px var(--ui-shadow);
 }
 
 .routing-save-state {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 8px;
   min-width: 0;
+  color: var(--ui-muted);
+  font-size: 12px;
 }
 
 .routing-state-dot {
@@ -350,24 +313,22 @@
   background: var(--ui-warning);
 }
 
-.routing-save-state strong {
-  display: block;
-  font-size: 12px;
-  font-weight: 550;
+.routing-state-applied {
+  background: var(--ui-success);
 }
 
-.routing-save-state div > span {
-  display: block;
-  margin-top: 4px;
-  color: var(--ui-muted);
-  font-size: 11px;
-  line-height: 1.5;
+.routing-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .routing-save-actions {
   display: flex;
-  flex-shrink: 0;
-  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
 }
 
 .routing-save-actions button {
@@ -385,24 +346,6 @@
   }
 }
 
-@media (max-width: 1080px) {
-  .routing-draft-notice {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .routing-save-bar {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  .routing-save-actions {
-    align-self: flex-end;
-  }
-}
-
 @media (max-width: 700px) {
   .routing-guide-content dl {
     grid-template-columns: 1fr;
@@ -411,18 +354,6 @@
   .routing-editor-footer > :first-child {
     max-width: 220px;
     line-height: 1.5;
-  }
-
-  .routing-save-bar {
-    bottom: 12px;
-  }
-
-  .routing-save-actions {
-    align-self: stretch;
-  }
-
-  .routing-save-actions button {
-    flex: 1;
   }
 }
 

@@ -83,9 +83,7 @@ export function RoutingEditor({
           />
         </div>
         <div className="routing-editor-footer">
-          <span id={help_id}>
-            Validated against your complete configuration before saving
-          </span>
+          <span id={help_id}>Save validates the complete configuration.</span>
           <span>
             Ln {cursor.line}, Col {cursor.column}
           </span>
@@ -97,7 +95,7 @@ export function RoutingEditor({
       <details className="routing-guide">
         <summary>
           <span>
-            <Info size={16} aria-hidden="true" />A quick guide to routing policy
+            <Info size={16} aria-hidden="true" /> Routing policy reference
           </span>
           <ChevronDown size={16} aria-hidden="true" />
         </summary>
@@ -136,11 +134,6 @@ export function RoutingEditor({
               </dd>
             </div>
           </dl>
-          <p>
-            Save validates all profiles and routes together. Apply reloads the
-            running gateway. Listener and service settings stay in your config
-            file.
-          </p>
         </div>
       </details>
     </>

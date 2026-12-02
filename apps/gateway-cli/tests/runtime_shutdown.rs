@@ -216,8 +216,42 @@ level = "info"
 "#
   );
   fs::write(&path, &original).unwrap();
+  let runtime_status = || async {
+    let output = tokio::time::timeout(
+      WAIT,
+      Command::new(env!("CARGO_BIN_EXE_tokn-gateway"))
+        .arg("--config")
+        .arg(&path)
+        .arg("runtime-status")
+        .kill_on_drop(true)
+        .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+  };
+  assert!(runtime_status().await.is_null());
+
   let mut frontend = frontend(home.path(), &path);
   ready_frontend(&mut frontend, proxy, home.path()).await;
+  let frontend_pid = frontend.id().unwrap();
+  tokio::time::timeout(WAIT, async {
+    loop {
+      let report = runtime_status().await;
+      if !report.is_null() {
+        assert_eq!(
+          report,
+          serde_json::json!({"frontend_pid": frontend_pid, "main_worker_id": null, "workers": []})
+        );
+        break;
+      }
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+  })
+  .await
+  .unwrap();
   let mut worker = start(home.path(), &path);
   tokio::time::timeout(WAIT, async {
     loop {
@@ -231,6 +265,16 @@ level = "info"
   })
   .await
   .unwrap();
+
+  let report = runtime_status().await;
+  assert_eq!(report["frontend_pid"], frontend_pid);
+  let workers = report["workers"].as_array().unwrap();
+  assert_eq!(workers.len(), 1);
+  assert_eq!(workers[0]["worker_id"], report["main_worker_id"]);
+  assert!(workers[0]["version"].is_string());
+  assert_eq!(workers[0]["state"], "current");
+  assert!(workers[0]["weight"].as_u64().unwrap() > 0);
+  assert_eq!(workers[0]["in_flight"], 0);
 
   let upstream_task = tokio::spawn(async move {
     for _ in 0..2 {
@@ -292,6 +336,7 @@ ports = [{}]
   assert!(worker.try_wait().unwrap().is_none());
 
   fs::write(&path, "[malformed").unwrap();
+  assert_eq!(runtime_status().await["frontend_pid"], frontend_pid);
   let (success, log) = reload().await;
   assert!(!success, "{log}");
   connect(200).await;
@@ -304,6 +349,7 @@ ports = [{}]
     .unwrap()
     .success());
   assert_clean_exit(&mut worker, home.path()).await;
+  assert!(runtime_status().await.is_null());
 }
 
 async fn ready_frontend(child: &mut Child, address: SocketAddr, home: &Path) {

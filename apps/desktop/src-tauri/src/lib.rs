@@ -15,6 +15,8 @@ pub fn run() {
     .manage(accounts::Logins::default())
     .invoke_handler(tauri::generate_handler![
       commands::gateway_status,
+      commands::gateway_runtime_status,
+      commands::read_gateway_configuration,
       commands::start_gateway,
       commands::stop_gateway,
       commands::reload_gateway,
@@ -29,6 +31,7 @@ pub fn run() {
       accounts::complete_account_login,
       accounts::cancel_account_login,
       commands::read_usage,
+      commands::read_daily_activity,
       inspect::inspect_query
     ])
     .setup(|app| {

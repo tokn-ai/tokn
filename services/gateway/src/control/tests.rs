@@ -1,6 +1,53 @@
 use super::*;
 
 #[tokio::test]
+async fn runtime_status_distinguishes_missing_and_stale_sockets() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = control_socket_path(directory.path());
+  assert!(read_runtime_status(&path).await.unwrap().is_none());
+
+  std::fs::write(&path, b"not a socket").unwrap();
+  let error = read_runtime_status(&path).await.unwrap_err();
+  assert!(error.to_string().contains("not a Unix socket"));
+  std::fs::remove_file(&path).unwrap();
+
+  drop(UnixListener::bind(&path).unwrap());
+  let error = read_runtime_status(&path).await.unwrap_err();
+  assert!(error.to_string().contains("connect to the frontend control socket"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn runtime_status_checks_the_frontend_pid_against_the_socket_peer() {
+  let directory = tempfile::tempdir().unwrap();
+  let path = control_socket_path(directory.path());
+  let listener = UnixListener::bind(&path).unwrap();
+  let server = tokio::spawn(async move {
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut stream = BufReader::new(stream);
+    assert!(matches!(
+      read_message::<ControlRequest>(&mut stream).await.unwrap(),
+      ControlRequest::RuntimeStatus
+    ));
+    write_message(
+      stream.get_mut(),
+      &ControlReply::RuntimeStatus {
+        report: RuntimeStatus {
+          frontend_pid: std::process::id() + 1,
+          main_worker_id: None,
+          workers: Vec::new(),
+        },
+      },
+    )
+    .await
+    .unwrap();
+  });
+  let error = read_runtime_status(&path).await.unwrap_err();
+  assert!(error.to_string().contains("PID does not match its control socket peer"));
+  server.await.unwrap();
+}
+
+#[tokio::test]
 async fn reload_reports_generation_and_sanitizes_invalid_config_errors() {
   let directory = tempfile::tempdir().unwrap();
   let path = control_socket_path(directory.path());

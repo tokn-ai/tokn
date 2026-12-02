@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowRight, ChevronRight, FileCode2, Search } from "lucide-react";
+import {
+  ArrowRight,
+  ChevronRight,
+  FileCode2,
+  GitBranch,
+  Search,
+} from "lucide-react";
 import { Modal } from "../Modal";
 import type {
   RoutingOverview,
@@ -154,11 +160,6 @@ export function RoutingBrowser({
                 onClick={() => setActiveTab(item)}
               >
                 {item === "profiles" ? "Profiles" : "Routes"}
-                <span>
-                  {item === "profiles"
-                    ? overview.profiles.length
-                    : overview.routes.length}
-                </span>
               </button>
             ))}
           </div>
@@ -177,77 +178,70 @@ export function RoutingBrowser({
           />
         </label>
       </div>
-      <div className="routing-browser-description">
-        <p>
-          {tab === "profiles"
-            ? is_v2
-              ? "Profiles select a route and define how clients use it."
-              : "Profiles choose the routing policy and accounts for each workflow."
-            : "Routes define request handling and provider selection."}
-        </p>
-        <span>Saved configuration</span>
-      </div>
       <section
         className="routing-browser-directory"
         aria-label={`Saved ${tab}`}
       >
-        <div
-          className={`routing-browser-columns routing-browser-columns-${tab}`}
-          aria-hidden="true"
-        >
-          <span>{tab === "profiles" ? "Profile" : "Route"}</span>
-          <span>
-            {tab === "profiles" ? (is_v2 ? "Route" : "Mode") : "Target"}
-          </span>
-          <span>{tab === "profiles" ? "API path" : "Used by"}</span>
-          <span />
-        </div>
         {visible_count === 0 ? (
           <div className="routing-browser-empty">
-            <Search size={22} strokeWidth={1.5} aria-hidden="true" />
+            {search ? (
+              <Search size={22} strokeWidth={1.5} aria-hidden="true" />
+            ) : (
+              <GitBranch size={22} strokeWidth={1.5} aria-hidden="true" />
+            )}
             <h3>{search ? `No ${tab} match` : `No ${tab} configured`}</h3>
             <p>
               {search
                 ? "Try a name, endpoint, provider, or route."
                 : tab === "routes"
-                  ? "Add a route in the Advanced editor, then reference it from a profile."
-                  : "Add a profile in the Advanced editor to define a routing policy."}
+                  ? "Define a route, then reference it from a profile."
+                  : "Add a profile to define a routing policy."}
             </p>
             <button
               type="button"
               disabled={disabled}
               onClick={search ? () => setQuery("") : edit}
             >
-              {search ? "Clear search" : "Open Advanced editor"}
+              {search ? "Clear search" : "Edit policy"}
             </button>
           </div>
         ) : (
-          <ul className="routing-browser-rows">
-            {tab === "profiles"
-              ? profiles.map((item) => (
-                  <ProfileRow
-                    key={resourceKey(item)}
-                    profile={item}
-                    is_v2={is_v2}
-                    config_path={config_path}
-                    disabled={disabled}
-                    onOpen={() =>
-                      setSelected({ kind: "profile", key: resourceKey(item) })
-                    }
-                  />
-                ))
-              : routes.map((item) => (
-                  <RouteRow
-                    key={resourceKey(item)}
-                    route={item}
-                    config_path={config_path}
-                    disabled={disabled}
-                    onOpen={() =>
-                      setSelected({ kind: "route", key: resourceKey(item) })
-                    }
-                  />
-                ))}
-          </ul>
+          <>
+            <div className="routing-browser-columns" aria-hidden="true">
+              <span>{tab === "profiles" ? "Profile" : "Route"}</span>
+              <span>
+                {tab === "profiles" ? (is_v2 ? "Route" : "Mode") : "Target"}
+              </span>
+              <span>{tab === "profiles" ? "API path" : "Used by"}</span>
+              <span />
+            </div>
+            <ul className="routing-browser-rows">
+              {tab === "profiles"
+                ? profiles.map((item) => (
+                    <ProfileRow
+                      key={resourceKey(item)}
+                      profile={item}
+                      is_v2={is_v2}
+                      config_path={config_path}
+                      disabled={disabled}
+                      onOpen={() =>
+                        setSelected({ kind: "profile", key: resourceKey(item) })
+                      }
+                    />
+                  ))
+                : routes.map((item) => (
+                    <RouteRow
+                      key={resourceKey(item)}
+                      route={item}
+                      config_path={config_path}
+                      disabled={disabled}
+                      onOpen={() =>
+                        setSelected({ kind: "route", key: resourceKey(item) })
+                      }
+                    />
+                  ))}
+            </ul>
+          </>
         )}
         <footer className="routing-browser-directory-footer">
           <span>
@@ -266,7 +260,7 @@ export function RoutingBrowser({
         <Modal
           key={`${selected?.kind}:${selected?.key}`}
           title={detail.id}
-          description={`${profile ? "Profile" : "Route"} · ${sectionLabel(source.section)} · Saved configuration`}
+          description={`${profile ? "Profile" : "Route"} · ${sectionLabel(source.section)}`}
           class_name="routing-browser-panel"
           return_focus={directory}
           busy={disabled}
@@ -370,10 +364,7 @@ export function RoutingBrowser({
               <code>{sectionLabel(source.section)}</code>
               <p className="routing-browser-source-path">{source.path}</p>
               {source.generated && is_v2 && (
-                <p>
-                  Generated from the default policy. This defines the default
-                  profile and route; other named profiles have their own policy.
-                </p>
+                <p>Generated from the default policy.</p>
               )}
               {!can_edit && (
                 <p>
@@ -384,16 +375,12 @@ export function RoutingBrowser({
             </section>
           </div>
           <footer className="routing-browser-panel-footer">
-            <span>
-              {can_edit
-                ? "Changes are made in the Advanced editor."
-                : "This source is read only in the app."}
-            </span>
             {can_edit && (
               <button type="button" disabled={disabled} onClick={edit}>
-                <FileCode2 size={15} aria-hidden="true" /> Edit in Advanced
+                <FileCode2 size={15} aria-hidden="true" /> Edit policy
               </button>
             )}
+            {!can_edit && <span>Read-only source</span>}
           </footer>
         </Modal>
       )}

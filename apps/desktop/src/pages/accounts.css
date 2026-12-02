@@ -6,19 +6,19 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 12px;
-  margin-bottom: 20px;
+  gap: 8px;
+  margin-bottom: 14px;
 }
 
 .accounts-search {
   display: flex;
   align-items: center;
-  flex: 1 1 230px;
+  flex: 1 1 215px;
   gap: 9px;
   min-width: 180px;
   padding: 0 12px;
-  border: 1px solid var(--ui-border);
-  border-radius: 9px;
+  border: 1px solid var(--ui-border-strong);
+  border-radius: 7px;
   background: var(--ui-surface);
   color: var(--ui-muted);
 }
@@ -31,7 +31,7 @@
 .accounts-search input {
   width: 100%;
   min-width: 0;
-  height: 38px;
+  height: 34px;
   padding: 0;
   border: 0;
   outline: none;
@@ -42,52 +42,32 @@
   outline: none;
 }
 
-.accounts-provider-filter {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.accounts-provider-filter select {
-  width: auto;
-  min-width: 135px;
-}
-
-.accounts-field-label {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-}
-
-.accounts-filter-group {
+.accounts-filter {
+  position: relative;
   display: inline-flex;
-  gap: 2px;
-  padding: 3px;
-  border: 1px solid var(--ui-border);
-  border-radius: 9px;
-  background: var(--ui-surface-raised);
+  max-width: min(36%, 190px);
 }
 
-.accounts-filter-group button {
-  min-height: 30px;
-  padding: 5px 10px;
-  border-color: transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--ui-muted);
+.accounts-filter select {
+  appearance: none;
+  min-width: 106px;
+  width: 100%;
+  height: 36px;
+  padding: 5px 30px 5px 10px;
   font-size: 12px;
-  white-space: nowrap;
 }
 
-.accounts-filter-group button[aria-pressed="true"] {
-  border-color: var(--ui-border);
-  background: var(--ui-surface);
-  color: var(--ui-text);
-  box-shadow: 0 1px 2px var(--ui-shadow);
+.accounts-filter > svg {
+  position: absolute;
+  top: 50%;
+  right: 9px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--ui-muted);
+}
+
+.accounts-refresh {
+  padding-inline: 9px;
 }
 
 .accounts-draft-note {
@@ -134,12 +114,15 @@
 }
 
 .accounts-empty {
-  display: flex;
+  display: grid;
+  justify-items: center;
+  align-content: center;
   align-items: center;
-  flex-direction: column;
-  padding: 60px 24px;
-  border: 1px dashed var(--ui-border-strong);
+  min-height: 235px;
+  padding: 27px 22px;
+  border: 1px solid var(--ui-border);
   border-radius: 12px;
+  background: var(--ui-surface);
   color: var(--ui-muted);
   text-align: center;
 }
@@ -147,28 +130,48 @@
 .accounts-empty h2 {
   margin: 14px 0 7px;
   color: var(--ui-text);
-  font-size: 19px;
+  font-size: 18px;
 }
 
 .accounts-empty p {
-  margin: 0 0 22px;
+  margin: 0 0 16px;
   font-size: 13px;
 }
 
 .accounts-empty-symbol {
   display: grid;
   place-items: center;
-  width: 42px;
-  height: 42px;
+  width: 45px;
+  height: 45px;
   border-radius: 12px;
   color: var(--ui-accent);
   background: var(--ui-accent-surface);
-  font-size: 25px;
 }
 
+.accounts-load-error .notice {
+  max-width: 100%;
+  text-align: left;
+}
+
+.accounts-loading-icon {
+  margin-bottom: 10px;
+  animation: accounts-spin 1s linear infinite;
+}
+
+@keyframes accounts-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .accounts-loading-icon {
+    animation: none;
+  }
+}
 .app-modal.account-panel {
-  width: min(860px, calc(100vw - 48px));
-  height: min(720px, calc(100dvh - 48px));
+  width: min(730px, calc(100vw - 48px));
+  height: min(610px, calc(100dvh - 48px));
   max-height: calc(100dvh - 48px);
   padding: 0;
   overflow: hidden;
@@ -183,7 +186,7 @@
   flex: 0 0 auto;
   align-items: flex-start;
   margin: 0;
-  padding: 24px 24px 20px;
+  padding: 18px 22px 16px;
   border-bottom: 1px solid var(--ui-border);
 }
 
@@ -209,13 +212,13 @@
 .account-detail-tabs {
   display: flex;
   flex: 0 0 auto;
-  gap: 24px;
-  padding: 0 24px;
+  gap: 20px;
+  padding: 0 22px;
   border-bottom: 1px solid var(--ui-border);
 }
 
 .account-detail-tabs > button {
-  min-height: 49px;
+  min-height: 42px;
   padding: 0 1px;
   border: 0;
   border-bottom: 2px solid transparent;
@@ -238,7 +241,7 @@
 .account-detail-body {
   flex: 1 1 auto;
   min-height: 0;
-  padding: 24px;
+  padding: 19px 22px;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
@@ -293,7 +296,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 16px 24px;
+  padding: 12px 22px;
   border-top: 1px solid var(--ui-border);
   background: var(--ui-surface);
 }
@@ -646,57 +649,81 @@
   font-size: 11px;
 }
 
-.account-add-intro {
-  margin: -4px 0 22px;
-  color: var(--ui-muted);
-  font-size: 13px;
+.account-add-modal .account-form {
+  gap: 13px;
 }
 
 .account-provider-error {
   padding: 5px 0 12px;
 }
 
-.account-provider-error p {
-  color: var(--ui-muted);
-  font-size: 13px;
-}
-
-.account-login-method {
-  display: grid;
-  gap: 13px;
-  padding: 16px;
+.account-method-options {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
   border: 1px solid var(--ui-border);
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--ui-surface-raised);
 }
 
-.account-login-method h3 {
-  margin: 0 0 5px;
-  font-size: 12px;
-}
-
-.account-login-method p {
-  margin: 0;
+.account-method-options button {
+  flex: 1;
+  min-height: 30px;
+  padding: 5px 8px;
+  border-color: transparent;
+  background: transparent;
   color: var(--ui-muted);
-  font-size: 11px;
 }
 
-.account-login-method button {
-  justify-self: start;
+.account-method-options button[aria-pressed="true"] {
+  border-color: var(--ui-border);
+  background: var(--ui-surface);
+  color: var(--ui-text);
+  box-shadow: 0 1px 2px var(--ui-shadow);
 }
 
-.account-import-heading {
-  padding-top: 5px;
+.account-import-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 13px;
+}
+
+.account-import-fields > label {
+  flex: 1 1 155px;
+}
+
+.account-add-options {
+  padding-block: 3px;
   font-size: 12px;
-  font-weight: 600;
+}
+
+.account-add-options summary {
+  width: fit-content;
+  color: var(--ui-muted);
+  cursor: pointer;
+}
+
+.account-add-options input {
+  margin: 10px 0 4px;
+}
+
+.account-add-modal .account-form > button {
+  justify-self: end;
 }
 
 .account-login-progress {
-  margin: 16px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
   color: var(--ui-muted);
   font-size: 12px;
 }
 
+.account-login-progress .accounts-loading-icon {
+  flex-shrink: 0;
+  margin: 0;
+}
 .account-device-ticket {
   margin-top: 18px;
   padding: 18px;
@@ -757,8 +784,8 @@
   .accounts-search {
     flex-basis: 100%;
   }
-  .accounts-filter-group button {
-    padding-inline: 8px;
+  .accounts-filter {
+    max-width: 48%;
   }
   .app-modal.account-panel {
     width: calc(100vw - 24px);

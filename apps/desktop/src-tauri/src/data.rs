@@ -30,3 +30,8 @@ pub fn usage() -> Result<Vec<UsageSummary>> {
       .collect(),
   )
 }
+
+pub fn daily_activity() -> Result<Vec<tokn_viewer::DailyActivity>> {
+  let path = crate::config::load()?.persistence().resolve_paths()?.usage_db;
+  Ok(tokn_viewer::daily_activity(&path)?)
+}

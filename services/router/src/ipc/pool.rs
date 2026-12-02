@@ -131,6 +131,36 @@ impl AbTest {
 }
 
 impl RoutingTable {
+  fn report(&self, now: Instant) -> RoutingReport {
+    RoutingReport {
+      generation: self.generation,
+      main_worker_id: self.main_worker_id.clone(),
+      ab_test: self.ab_test.as_ref().map(|experiment| experiment.status(now)),
+      workers: self
+        .workers
+        .iter()
+        .enumerate()
+        .map(|(index, worker)| {
+          let stats = &self.stats[index];
+          WorkerStatus {
+            worker_id: worker.worker_id.clone(),
+            version: stats.version.read().clone(),
+            weight: self.weights[index],
+            state: *stats.state.read(),
+            in_flight: stats.in_flight.load(Ordering::Relaxed),
+            requests: stats.requests.load(Ordering::Relaxed),
+            completed: stats.completed.load(Ordering::Relaxed),
+            cancelled: stats.cancelled.load(Ordering::Relaxed),
+            transport_errors: stats.transport_errors.load(Ordering::Relaxed),
+            http_errors: stats.http_errors.load(Ordering::Relaxed),
+            response_headers_ms_total: stats.response_headers_ms_total.load(Ordering::Relaxed),
+            duration_ms_total: stats.duration_ms_total.load(Ordering::Relaxed),
+          }
+        })
+        .collect(),
+    }
+  }
+
   fn advance_ab_test(&mut self, now: Instant) {
     let Some(experiment) = &self.ab_test else {
       return;
@@ -339,6 +369,11 @@ impl WorkerPool {
   /// Called by the frontend clock independently of request arrivals.
   pub fn advance_ab_test(&self) {
     self.routing.write().advance_ab_test(Instant::now());
+  }
+
+  /// Observe the active worker table without advancing the rollout clock.
+  pub fn routing_snapshot(&self) -> RoutingReport {
+    self.routing.read().report(Instant::now())
   }
 
   async fn register_inner(
@@ -736,33 +771,7 @@ impl RoutingControl for WorkerPool {
     let mut routing = self.routing.write();
     let now = Instant::now();
     routing.advance_ab_test(now);
-    RoutingReport {
-      generation: routing.generation,
-      main_worker_id: routing.main_worker_id.clone(),
-      ab_test: routing.ab_test.as_ref().map(|experiment| experiment.status(now)),
-      workers: routing
-        .workers
-        .iter()
-        .enumerate()
-        .map(|(index, worker)| {
-          let stats = &routing.stats[index];
-          WorkerStatus {
-            worker_id: worker.worker_id.clone(),
-            version: stats.version.read().clone(),
-            weight: routing.weights[index],
-            state: *stats.state.read(),
-            in_flight: stats.in_flight.load(Ordering::Relaxed),
-            requests: stats.requests.load(Ordering::Relaxed),
-            completed: stats.completed.load(Ordering::Relaxed),
-            cancelled: stats.cancelled.load(Ordering::Relaxed),
-            transport_errors: stats.transport_errors.load(Ordering::Relaxed),
-            http_errors: stats.http_errors.load(Ordering::Relaxed),
-            response_headers_ms_total: stats.response_headers_ms_total.load(Ordering::Relaxed),
-            duration_ms_total: stats.duration_ms_total.load(Ordering::Relaxed),
-          }
-        })
-        .collect(),
-    }
+    routing.report(now)
   }
 
   async fn update_weights(&self, weights: BTreeMap<String, u32>) -> Result<RoutingReport> {

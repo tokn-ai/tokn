@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Check, Copy, KeyRound, RefreshCw } from "lucide-react";
+import { Check, Copy, KeyRound, LoaderCircle, RefreshCw } from "lucide-react";
 import { api } from "../../lib/tauri";
 import { useResource } from "../../lib/useResource";
 import type {
@@ -14,9 +14,11 @@ import { Modal } from "../Modal";
 export function AddAccount({
   onSaved,
   onClose,
+  return_focus,
 }: {
   onSaved: () => Promise<void>;
   onClose: () => void;
+  return_focus: RefObject<HTMLElement | null>;
 }) {
   const providers = useResource(api.accountProviders);
   const [provider_id, setProvider] = useState("");
@@ -24,6 +26,7 @@ export function AddAccount({
     providers.data?.find((item) => item.id === provider_id) ??
     providers.data?.[0];
   const [id, setId] = useState("");
+  const [method, setMethod] = useState<"login" | "import">("import");
   const [source, setSource] = useState("string");
   const [flavor, setFlavor] = useState<AccountImport["flavor"]>("api_key");
   const [value, setValue] = useState("");
@@ -42,6 +45,7 @@ export function AddAccount({
     };
   }, []);
   useEffect(() => {
+    setMethod(provider?.device_login ? "login" : "import");
     setSource(
       provider?.sources.includes("string")
         ? "string"
@@ -123,18 +127,32 @@ export function AddAccount({
       setError("Unable to copy. Select and copy the address or code manually.");
     }
   }
+  const login_available = Boolean(provider?.device_login);
+  const import_available = Boolean(provider?.sources.length);
+  const use_login =
+    login_available && (method === "login" || !import_available);
+
   return (
-    <Modal title="Add account" busy={busy} onClose={onClose}>
-      <p className="account-add-intro">
-        Connect a provider using sign-in or an existing credential.
-      </p>
+    <Modal
+      title="Add account"
+      class_name="account-add-modal"
+      return_focus={return_focus}
+      busy={busy}
+      onClose={onClose}
+    >
       <ErrorMessage error={providers.error || error} />
       {providers.loading ? (
-        <p>Loading providers…</p>
+        <div className="account-login-progress" role="status">
+          <LoaderCircle
+            className="accounts-loading-icon"
+            size={16}
+            aria-hidden="true"
+          />
+          Loading providers…
+        </div>
       ) : providers.error && !provider ? (
         <div className="account-provider-error">
-          <p>Provider options could not be loaded.</p>
-          <button onClick={() => void providers.refresh()}>
+          <button type="button" onClick={() => void providers.refresh()}>
             <RefreshCw size={15} />
             Try again
           </button>
@@ -149,117 +167,166 @@ export function AddAccount({
                 Provider
                 <select
                   value={provider.id}
-                  onChange={(event) => setProvider(event.target.value)}
+                  onChange={(event) => {
+                    setProvider(event.target.value);
+                    setError("");
+                  }}
                 >
                   {providers.data?.map((item) => (
                     <option key={item.id}>{item.id}</option>
                   ))}
                 </select>
               </label>
-              <label>
-                Account ID (optional)
-                <input
-                  value={id}
-                  maxLength={128}
-                  onChange={(event) => setId(event.target.value)}
-                  placeholder="Use provider identity automatically"
-                  autoComplete="off"
-                />
-              </label>
-              <p className="muted">
-                Leave the ID empty to use your provider identity, or a generated
-                unique name. Existing accounts will not be replaced.
-              </p>
-              {provider.device_login && (
-                <div className="account-login-method">
-                  <div>
-                    <h3>Sign in with your provider</h3>
-                    <p>Use a device code to connect your existing account.</p>
-                  </div>
-                  <button onClick={() => void login()}>
-                    <KeyRound size={15} />
-                    Sign in with device code
+              {login_available && import_available && (
+                <div
+                  className="account-method-options"
+                  role="group"
+                  aria-label="Connection method"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={use_login}
+                    onClick={() => {
+                      setMethod("login");
+                      setValue("");
+                      setError("");
+                    }}
+                  >
+                    Sign in
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={!use_login}
+                    onClick={() => {
+                      setMethod("import");
+                      setError("");
+                    }}
+                  >
+                    Import credential
                   </button>
                 </div>
               )}
-              <div className="account-import-heading">Import a credential</div>
-              <label>
-                Import from
-                <select
-                  value={source}
-                  onChange={(event) => {
-                    setSource(event.target.value);
-                    setValue("");
-                  }}
-                >
-                  {provider.sources.map((item) => (
-                    <option value={item} key={item}>
-                      {(
-                        {
-                          string: "Paste credential",
-                          env: "Environment variable",
-                          file: "Credential file",
-                        } as Record<string, string>
-                      )[item] ?? item}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {["string", "env", "file"].includes(source) && (
-                <label>
-                  Credential type
-                  <select
-                    value={flavor}
-                    onChange={(event) =>
-                      setFlavor(event.target.value as AccountImport["flavor"])
-                    }
-                  >
-                    {provider.api_key && (
-                      <option value="api_key">API key</option>
+              {use_login ? (
+                <p className="account-help">
+                  Tokn will give you a one-time code to enter on your provider’s
+                  sign-in page.
+                </p>
+              ) : import_available ? (
+                <>
+                  <div className="account-import-fields">
+                    <label>
+                      Import from
+                      <select
+                        value={source}
+                        onChange={(event) => {
+                          setSource(event.target.value);
+                          setValue("");
+                        }}
+                      >
+                        {provider.sources.map((item) => (
+                          <option value={item} key={item}>
+                            {(
+                              {
+                                string: "Paste credential",
+                                env: "Environment variable",
+                                file: "Credential file",
+                              } as Record<string, string>
+                            )[item] ?? item}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {["string", "env", "file"].includes(source) && (
+                      <label>
+                        Credential type
+                        <select
+                          value={flavor}
+                          onChange={(event) =>
+                            setFlavor(
+                              event.target.value as AccountImport["flavor"],
+                            )
+                          }
+                        >
+                          {provider.api_key && (
+                            <option value="api_key">API key</option>
+                          )}
+                          {provider.refresh_token && (
+                            <option value="refresh_token">Refresh token</option>
+                          )}
+                        </select>
+                      </label>
                     )}
-                    {provider.refresh_token && (
-                      <option value="refresh_token">Refresh token</option>
-                    )}
-                  </select>
-                </label>
-              )}
-              <label>
-                {source === "string"
-                  ? "Credential"
-                  : source === "env"
-                    ? "Environment variable name"
-                    : source === "file"
-                      ? "File path"
-                      : "Source value (optional)"}
-                <input
-                  type={source === "string" ? "password" : "text"}
-                  value={value}
-                  onChange={(event) => setValue(event.target.value)}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-              </label>
-              {source === "env" && (
-                <p className="muted">
-                  The variable must be available to the desktop process.
+                  </div>
+                  <label>
+                    {source === "string"
+                      ? "Credential"
+                      : source === "env"
+                        ? "Environment variable name"
+                        : source === "file"
+                          ? "File path"
+                          : "Source value (optional)"}
+                    <input
+                      type={source === "string" ? "password" : "text"}
+                      value={value}
+                      onChange={(event) => setValue(event.target.value)}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </label>
+                  {source === "env" && (
+                    <p className="muted">
+                      The variable must be available to the desktop process.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="account-help">
+                  This provider has no available connection methods.
                 </p>
               )}
+              {(login_available || import_available) && (
+                <details className="account-add-options">
+                  <summary>Account ID (optional)</summary>
+                  <input
+                    aria-label="Account ID"
+                    value={id}
+                    maxLength={128}
+                    onChange={(event) => setId(event.target.value)}
+                    placeholder="Assign automatically"
+                    autoComplete="off"
+                  />
+                  <p className="account-help">
+                    Leave blank to assign a unique ID from your provider
+                    identity.
+                  </p>
+                </details>
+              )}
               <button
+                type="button"
                 className="primary"
                 disabled={
-                  !source ||
-                  (["string", "env", "file"].includes(source) && !value.trim())
+                  !use_login &&
+                  (!import_available ||
+                    !source ||
+                    (["string", "env", "file"].includes(source) &&
+                      !value.trim()))
                 }
-                onClick={() => void save()}
+                onClick={() => void (use_login ? login() : save())}
               >
-                Verify and add account
+                {use_login && <KeyRound size={15} aria-hidden="true" />}
+                {use_login ? "Get sign-in code" : "Verify and add account"}
               </button>
             </fieldset>
           )}
           {busy && (
-            <p className="account-login-progress" role="status">
+            <div className="account-login-progress" role="status">
+              <LoaderCircle
+                className="accounts-loading-icon"
+                size={16}
+                aria-hidden="true"
+              />
               {phase || "Importing and verifying credential…"}
-            </p>
+            </div>
           )}
           {ticket && (
             <div className="account-device-ticket">

@@ -21,7 +21,6 @@ import type {
   SessionSummary,
   SessionUsage,
   TimezoneMode,
-  ViewerInfo,
   ViewName,
 } from "./types";
 
@@ -59,7 +58,7 @@ type HistoryMode = "push" | "replace" | null;
 class InspectApp extends LitElement {
   static properties = {
     active_view: { type: String },
-    info: { attribute: false },
+    filters_open: { state: true },
     requests: { attribute: false },
     request_days: { attribute: false },
     selected_day: { type: String },
@@ -105,7 +104,7 @@ class InspectApp extends LitElement {
   };
 
   declare active_view: ViewName;
-  declare info: ViewerInfo | undefined;
+  declare filters_open: boolean;
   declare requests: RequestSummary[];
   declare request_days: RequestDay[];
   declare selected_day: string | undefined;
@@ -177,6 +176,7 @@ class InspectApp extends LitElement {
   constructor() {
     super();
     this.active_view = "requests";
+    this.filters_open = false;
     this.requests = [];
     this.request_days = [];
     this.sessions = [];
@@ -321,7 +321,6 @@ class InspectApp extends LitElement {
 
   private async loadInitialData() {
     const workflow_id = ++this.navigation_workflow_id;
-    void this.loadInfo();
     await this.loadUrlState(workflow_id);
   }
 
@@ -367,20 +366,7 @@ class InspectApp extends LitElement {
       );
       return;
     }
-    void this.loadRequestDays();
-    let loaded: boolean;
-    if (this.selected_day) {
-      void this.loadRequestUrlPaths(this.selected_day);
-      loaded = await this.loadRequests();
-    } else {
-      loaded = await this.loadLatestRequests();
-      if (loaded && this.selected_day) {
-        void this.loadRequestUrlPaths(this.selected_day);
-      }
-      if (loaded && this.selected_day && this.hasAppliedFilters()) {
-        loaded = await this.loadRequests();
-      }
-    }
+    const loaded = await this.loadRequestsView();
     if (!loaded || workflow_id !== this.navigation_workflow_id) {
       return;
     }
@@ -399,14 +385,6 @@ class InspectApp extends LitElement {
         false,
         null,
       );
-    }
-  }
-
-  private async loadInfo() {
-    try {
-      this.info = await readInspector<ViewerInfo>("/api/info");
-    } catch {
-      this.info = undefined;
     }
   }
 
@@ -993,7 +971,7 @@ class InspectApp extends LitElement {
   ): Promise<boolean> {
     try {
       const sessions = await readInspector<SessionSummary[]>(
-        "/api/sessions?limit=100",
+        `/api/sessions?limit=${PAGE_LIMIT}`,
         controller.signal,
       );
       if (
@@ -1423,14 +1401,20 @@ class InspectApp extends LitElement {
     }
   }
 
-  private async loadRequestsView() {
+  private async loadRequestsView(): Promise<boolean> {
     void this.loadRequestDays();
     if (this.selected_day) {
       void this.loadRequestUrlPaths(this.selected_day);
-      await this.loadRequests();
-    } else {
-      await this.loadLatestRequests();
+      return this.loadRequests();
     }
+    const loaded = await this.loadLatestRequests();
+    if (loaded && this.selected_day) {
+      void this.loadRequestUrlPaths(this.selected_day);
+      if (this.hasAppliedFilters()) {
+        return this.loadRequests();
+      }
+    }
+    return loaded;
   }
 
   private setActiveView(
@@ -1465,13 +1449,24 @@ class InspectApp extends LitElement {
     this.syncUrl("push");
   }
 
+  private toggleFilters() {
+    if (
+      this.filters_open &&
+      this.renderRoot
+        .querySelector<HTMLInputElement>(".status-filter")
+        ?.reportValidity() === false
+    ) {
+      return;
+    }
+    this.filters_open = !this.filters_open;
+  }
+
   private renderDayPicker() {
     const days = this.pickerDays();
     const previous_day = this.adjacentAvailableDay(-1);
     const next_day = this.adjacentAvailableDay(1);
     return html`
       <div class="day-control">
-        <span class="control-label">UTC storage day</span>
         <div class="day-navigation">
           <button
             type="button"
@@ -1481,15 +1476,21 @@ class InspectApp extends LitElement {
             ?disabled=${!previous_day}
             @click=${() => previous_day && this.selectDay(previous_day)}
           >
-            ←
+            <span class="chevron-left" aria-hidden="true"></span>
           </button>
           <select
-            aria-label="Request storage day"
+            aria-label="Request date (UTC)"
             .value=${this.selected_day ?? ""}
             ?disabled=${days.length === 0}
             @change=${(event: Event) => this.selectDay((event.target as HTMLSelectElement).value)}
           >
-            ${this.selected_day ? nothing : html`<option value="">No request day</option>`}
+            ${
+              this.selected_day
+                ? nothing
+                : html`<option value="">
+                    ${this.request_days_loading ? "Finding dates…" : "Choose date"}
+                  </option>`
+            }
             ${days.map(
               (request_day) => html`
                 <option
@@ -1509,58 +1510,31 @@ class InspectApp extends LitElement {
             ?disabled=${!next_day}
             @click=${() => next_day && this.selectDay(next_day)}
           >
-            →
+            <span class="chevron-right" aria-hidden="true"></span>
           </button>
         </div>
+        <span title="Request databases are grouped by UTC date">UTC</span>
       </div>
     `;
   }
 
   private renderRequestToolbar() {
     const has_day = Boolean(this.selected_day);
+    const { provider_id, url_path, status, errors_only } = this.applied_filters;
+    const filter_count = [provider_id, url_path, status, errors_only].filter(
+      Boolean,
+    ).length;
     return html`
-      <section class="request-toolbar" aria-label="Request controls">
+      <form
+        class="request-toolbar"
+        aria-label="Request filters"
+        @submit=${this.submitFilters}
+      >
         <div class="toolbar-primary">
           ${this.renderDayPicker()}
-          <button
-            type="button"
-            class="refresh-button"
-            ?disabled=${!has_day || this.request_list_state === "loading"}
-            @click=${() => {
-              void this.loadRequests();
-              void this.loadRequestDays();
-              if (this.selected_day) {
-                void this.loadRequestUrlPaths(this.selected_day);
-              }
-            }}
-          >
-            <span aria-hidden="true">↻</span> Refresh requests
-          </button>
-          <div
-            class="timezone-toggle"
-            role="group"
-            aria-label="Timestamp timezone"
-          >
-            <button
-              type="button"
-              aria-pressed=${String(this.timezone === "local")}
-              @click=${() => this.setTimezone("local")}
-            >
-              Local
-            </button>
-            <button
-              type="button"
-              aria-pressed=${String(this.timezone === "utc")}
-              @click=${() => this.setTimezone("utc")}
-            >
-              UTC
-            </button>
-          </div>
-        </div>
-        <form class="filter-bar" @submit=${this.submitFilters}>
           <label class="search-field">
             <span class="visually-hidden">Search requests</span>
-            <span class="search-icon" aria-hidden="true">⌕</span>
+            <span class="search-icon" aria-hidden="true"></span>
             <input
               type="search"
               .value=${this.search_query}
@@ -1569,8 +1543,24 @@ class InspectApp extends LitElement {
               @input=${(event: Event) => (this.search_query = (event.target as HTMLInputElement).value)}
             />
           </label>
+          <button
+            type="button"
+            class="secondary-button filter-toggle"
+            aria-controls="request-filters"
+            aria-expanded=${String(this.filters_open)}
+            ?disabled=${!has_day}
+            @click=${this.toggleFilters}
+          >
+            Filters${filter_count ? html`<span class="filter-count">${filter_count}</span>` : nothing}
+          </button>
+        </div>
+        <div
+          id="request-filters"
+          class="filter-bar"
+          ?hidden=${!this.filters_open}
+        >
           <label>
-            <span class="visually-hidden">Provider ID</span>
+            <span>Provider</span>
             <input
               list="provider-options"
               .value=${this.provider_id}
@@ -1583,7 +1573,7 @@ class InspectApp extends LitElement {
             </datalist>
           </label>
           <label>
-            <span class="visually-hidden">URL path</span>
+            <span>URL path</span>
             <select
               class="url-path-filter"
               .value=${this.url_path}
@@ -1603,7 +1593,7 @@ class InspectApp extends LitElement {
             </select>
           </label>
           <label>
-            <span class="visually-hidden">Exact response status</span>
+            <span>HTTP status</span>
             <input
               class="status-filter"
               type="number"
@@ -1625,28 +1615,29 @@ class InspectApp extends LitElement {
             />
             <span>Errors only</span>
           </label>
-          <button
-            type="submit"
-            class="primary-button"
-            ?disabled=${!has_day || !this.filtersChanged()}
-          >
-            Apply
-          </button>
           ${
-            this.hasAppliedFilters()
+            this.hasAppliedFilters() || this.filtersChanged()
               ? html`<button
                   type="button"
                   class="text-button"
                   @click=${this.clearFilters}
                 >
-                  Clear
+                  Clear all
                 </button>`
               : nothing
           }
-        </form>
-        ${this.request_days_error ? html`<p class="toolbar-warning" role="status">Day scan: ${this.request_days_error}</p>` : nothing}
+        </div>
+        <button
+          type="submit"
+          class="primary-button request-filter-submit"
+          aria-label="Apply request filters"
+          ?disabled=${!has_day || !this.filtersChanged()}
+        >
+          Apply
+        </button>
+        ${this.request_days_error ? html`<p class="toolbar-warning" role="status">Request dates: ${this.request_days_error}</p>` : nothing}
         ${this.request_url_paths_error ? html`<p class="toolbar-warning" role="status">URL paths: ${this.request_url_paths_error}</p>` : nothing}
-      </section>
+      </form>
     `;
   }
 
@@ -1658,14 +1649,10 @@ class InspectApp extends LitElement {
         aria-busy=${String(this.request_list_state === "loading")}
       >
         <header class="list-pane-header">
-          <div>
-            <strong>Requests</strong>
-            <span
-              >${this.requests.length.toLocaleString()}
-              loaded${this.next_cursor ? " · more available" : ""}</span
-            >
-          </div>
-          ${this.hasAppliedFilters() ? html`<span class="filter-indicator">Filtered</span>` : nothing}
+          <strong
+            >${has_content ? `${this.requests.length.toLocaleString()}${this.next_cursor ? "+" : ""} ${this.requests.length === 1 && !this.next_cursor ? "request" : "requests"}` : "Requests"}</strong
+          >
+          ${has_content ? html`<span>Newest first</span>` : nothing}
         </header>
         ${
           this.request_list_state === "loading"
@@ -1684,7 +1671,7 @@ class InspectApp extends LitElement {
                   <span>${this.request_list_error}</span>
                   <button
                     type="button"
-                    @click=${() => void this.loadRequests()}
+                    @click=${() => void this.loadRequestsView()}
                   >
                     Retry
                   </button>
@@ -1710,9 +1697,25 @@ class InspectApp extends LitElement {
                 ></request-list>
               `
             : this.request_list_state === "ready"
-              ? html`<p class="empty">
-                  No persisted requests match these filters.
-                </p>`
+              ? this.hasAppliedFilters()
+                ? html`<div class="empty">
+                    <strong>No matching requests</strong>
+                    <button
+                      type="button"
+                      class="text-button"
+                      @click=${this.clearFilters}
+                    >
+                      Clear filters
+                    </button>
+                  </div>`
+                : html`<div class="empty">
+                    <strong
+                      >${this.selected_day ? "No requests on this date" : "No recorded requests yet"}</strong
+                    >
+                    <span
+                      >${this.selected_day ? "Choose another date to see its requests." : "Requests will appear here as the gateway records them."}</span
+                    >
+                  </div>`
               : this.request_list_state === "idle"
                 ? html`<p class="empty">Choose an available request day.</p>`
                 : nothing
@@ -1746,9 +1749,7 @@ class InspectApp extends LitElement {
                   </button>
                 </div>
               `
-            : has_content && this.request_list_state === "ready"
-              ? html`<p class="end-of-list">End of loaded day</p>`
-              : nothing
+            : nothing
         }
       </div>
     `;
@@ -1760,17 +1761,8 @@ class InspectApp extends LitElement {
     return html`
       <div class="list-pane" aria-busy=${String(this.sessions_loading)}>
         <header class="list-pane-header">
-          <div>
-            <strong>Recent sessions</strong>
-            <span>
-              ${
-                this.session_search_query
-                  ? `${sessions.length.toLocaleString()} of ${this.sessions.length.toLocaleString()} loaded`
-                  : `${this.sessions.length.toLocaleString()} loaded · newest first`
-              }
-            </span>
-          </div>
-          ${this.session_search_query ? html`<span class="filter-indicator">Filtered</span>` : nothing}
+          <strong>Recent sessions</strong>
+          ${has_content ? html`<span>${this.session_search_query ? `${sessions.length.toLocaleString()} of ` : ""}${this.sessions.length.toLocaleString()}</span>` : nothing}
         </header>
         ${
           this.sessions_loading
@@ -1805,24 +1797,31 @@ class InspectApp extends LitElement {
                 ></session-list>
               `
             : this.sessions_loaded && this.session_search_query
-              ? html`<p class="empty">No recent sessions match this filter.</p>`
+              ? html`<div class="empty">
+                  <strong>No matching sessions</strong>
+                  <button
+                    type="button"
+                    class="text-button"
+                    @click=${() => (this.session_search_query = "")}
+                  >
+                    Clear search
+                  </button>
+                </div>`
               : this.sessions_loaded
                 ? html`
-                    <div class="empty empty-session-list">
-                      <strong>No semantic sessions available</strong>
+                    <div class="empty">
+                      <strong>No sessions recorded yet</strong>
                       <span
-                        >The gateway records successful sessions here when
-                        session persistence is enabled.</span
+                        >Sessions appear here when session persistence is
+                        enabled.</span
                       >
                     </div>
                   `
                 : nothing
         }
         ${
-          has_content && !this.session_search_query
-            ? html`<p class="end-of-list">
-                ${this.sessions.length === 100 ? "Latest 100 sessions" : "End of recent sessions"}
-              </p>`
+          this.sessions.length === PAGE_LIMIT && !this.session_search_query
+            ? html`<p class="end-of-list">Latest ${PAGE_LIMIT} sessions</p>`
             : nothing
         }
       </div>
@@ -1855,10 +1854,10 @@ class InspectApp extends LitElement {
 
   private renderSessionToolbar() {
     return html`
-      <section class="session-toolbar">
+      <section class="session-toolbar" aria-label="Session filter">
         <label class="session-search-field">
           <span class="visually-hidden">Filter recent sessions</span>
-          <span class="search-icon" aria-hidden="true">⌕</span>
+          <span class="search-icon" aria-hidden="true"></span>
           <input
             type="search"
             .value=${this.session_search_query}
@@ -1866,30 +1865,45 @@ class InspectApp extends LitElement {
             @input=${(event: Event) => (this.session_search_query = (event.target as HTMLInputElement).value)}
           />
         </label>
-        <p>
-          <span class="source-indicator" aria-hidden="true"></span>Semantic
-          trees and content from <code>sessions.db</code>
-        </p>
-        <div class="session-toolbar-actions">
+      </section>
+    `;
+  }
+
+  private renderHeader() {
+    const requests_view = this.active_view === "requests";
+    const title = requests_view ? "Refresh requests" : "Refresh sessions";
+    return html`
+      <header class="activity-header">
+        <h1>Activity</h1>
+        <nav class="view-navigation" aria-label="Activity views">
           <button
             type="button"
-            class="refresh-button"
-            ?disabled=${this.sessions_loading}
-            @click=${() => void this.refreshSessions()}
+            aria-current=${requests_view ? "page" : "false"}
+            @click=${() => this.setActiveView("requests")}
           >
-            <span aria-hidden="true">↻</span> Refresh sessions
+            Requests
           </button>
+          <button
+            type="button"
+            aria-current=${requests_view ? "false" : "page"}
+            @click=${() => this.setActiveView("sessions")}
+          >
+            Sessions
+          </button>
+        </nav>
+        <div class="activity-tools">
           <div
             class="timezone-toggle"
             role="group"
             aria-label="Timestamp timezone"
+            title="Change how timestamps are displayed"
           >
             <button
               type="button"
               aria-pressed=${String(this.timezone === "local")}
               @click=${() => this.setTimezone("local")}
             >
-              Local
+              Local time
             </button>
             <button
               type="button"
@@ -1899,57 +1913,29 @@ class InspectApp extends LitElement {
               UTC
             </button>
           </div>
+          <button
+            type="button"
+            class="icon-button refresh-button"
+            aria-label=${title}
+            title=${title}
+            ?disabled=${requests_view ? this.request_list_state === "loading" : this.sessions_loading}
+            @click=${() => (requests_view ? void this.loadRequestsView() : void this.refreshSessions())}
+          >
+            <span aria-hidden="true">↻</span>
+          </button>
         </div>
-      </section>
+      </header>
     `;
   }
 
   render() {
-    const data_path =
-      this.active_view === "sessions"
-        ? this.info?.sessions_db
-        : this.info?.requests_dir;
     const has_selection =
       this.active_view === "requests"
         ? Boolean(this.selected_request_id)
         : this.requested_session_id !== undefined;
     return html`
-      <header class="app-header">
-        <div>
-          <p class="activity-eyebrow">OBSERVABILITY</p>
-          <h1>Activity</h1>
-          <p class="activity-description">
-            Follow a request. Understand the conversation.
-          </p>
-        </div>
-        <span
-          class="activity-readonly"
-          title="Browse local history without changing stored requests or sessions."
-          >Read only</span
-        >
-      </header>
-      <main class="app-shell">
-        <div class="shell-navigation">
-          <nav class="view-navigation" aria-label="Inspector views">
-            <button
-              type="button"
-              aria-current=${this.active_view === "requests" ? "page" : "false"}
-              @click=${() => this.setActiveView("requests")}
-            >
-              Requests
-            </button>
-            <button
-              type="button"
-              aria-current=${this.active_view === "sessions" ? "page" : "false"}
-              @click=${() => this.setActiveView("sessions")}
-            >
-              Sessions
-            </button>
-          </nav>
-          <span class="data-path" title=${data_path ?? ""}
-            >${data_path ? "Stored on this device" : "Loading data source…"}</span
-          >
-        </div>
+      ${this.renderHeader()}
+      <div class="activity-body">
         ${
           this.active_view === "requests"
             ? this.renderRequestToolbar()
@@ -1988,7 +1974,7 @@ class InspectApp extends LitElement {
             }
           </article>
         </section>
-      </main>
+      </div>
     `;
   }
 }

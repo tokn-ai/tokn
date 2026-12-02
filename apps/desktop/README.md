@@ -21,9 +21,14 @@ builds do not require WebKit/GTK or other desktop libraries.
 
 ## What the app manages
 
-- **Overview:** check the first loopback `llm_api` listener (sorted by listener
-  ID), start the bundled gateway, stop a gateway owned by this app, and view
-  recorded usage for the past 24 hours.
+- **Home** shows recorded model request attempts over the last 365 UTC dates,
+  the current and longest streak in that window, and request and token totals
+  by model for the past 24 hours. Select an active day to open its request log.
+- **Gateway** groups operations in three sections. Frontend shows the listener process, configured listeners, and
+  the default API base URL. Backend shows registered workers, their traffic
+  weights, and in-flight requests. Management starts and stops the gateway
+  process owned by Tokn Desktop and reloads configuration through the private
+  control socket.
 - **Accounts:** search a full-width list grouped by provider; open an account in
   a floating panel with Settings, Credentials, and Usage tabs. Edit labels and shared
   active/fallback/disabled state; filter by provider and activation; remove accounts; check authentication and live
@@ -47,8 +52,8 @@ builds do not require WebKit/GTK or other desktop libraries.
   back to the list. If the summary fails, the loaded TOML remains available in the editor.
   Save validates the complete candidate with the existing configuration
   validator (including legacy fragments) and uses a locked, atomic replacement with a revision check.
-  Unrelated sections and their comments are retained. Apply calls the local admin
-  reload endpoint. If the gateway cannot confirm the reload, the app reports the
+  Unrelated sections and their comments are retained. Apply uses the frontend's
+  private control socket. If the gateway cannot confirm the reload, the app reports the
   error and keeps the saved file. Runtime
   linking can reject a configuration accepted by the structural compiler.
 - **Activity:** the request/session inspector. Browse UTC request days,
@@ -61,13 +66,14 @@ builds do not require WebKit/GTK or other desktop libraries.
   Missing, unavailable and older databases retain their existing error states;
   opening Activity never creates or migrates a database.
 
-Pages load on their first visit and retain their state when switching screens.
+Pages load on their first visit and retain their state and scroll position when
+switching tabs.
 Account drafts survive closing the panel, account selection, and filtering; each
 unsaved account is marked in the list. Closing with Escape or the backdrop returns
 to the list. Dismissal is disabled during account operations; successful removal
 returns to the list. Provider quota checks remain on demand. Routing keeps its editor draft until saved or explicitly
-reloaded. Use Command/Ctrl + 1–4 to switch between Overview, Activity, Accounts,
-and Routing when focus is outside an editor and no dialog is open.
+reloaded. Use Command/Ctrl + 1–5 to switch between Home, Activity, Gateway,
+Accounts, and Routing when focus is outside an editor and no dialog is open.
 
 The app uses `~/.tokn/router/config.toml` and the normal auth store. It supports both
 legacy and v2 configuration with a fixed loopback API port. It does not migrate
@@ -82,15 +88,15 @@ Quit close the supervision pipe so the gateway drains its worker and shuts down
 the frontend it started. An unexpected desktop exit also closes the pipe.
 Desktop leaves an existing frontend and its workers under their original owner's
 control. If an externally started worker takes over the desktop frontend, the
-app's worker retires and Overview reports external ownership. The frontend and
+app's worker retires and Management reports external ownership. The frontend and
 replacement worker continue serving after Desktop stops or quits.
 When an external candidate is attached, Stop retires the desktop worker and the
 frontend continues serving through the candidate.
-Apply uses the loopback reload endpoint on managed and external gateways.
-A frontend with one active worker can reload from a shared configuration source.
-During a rollout, or after a restart-only change, the frontend reports a conflict.
-If an older gateway lacks the endpoint, apply saved changes through its process
-manager. Gateway logs use the configuration's existing logging setup. Desktop
+Apply uses the same local control operation as `tokn-gateway reload` on managed
+and external frontends started with the selected configuration. A frontend with
+one active worker can reload from a shared configuration source. During a rollout,
+or after a restart-only change, the frontend reports a conflict. Gateway logs use
+the configuration's existing logging setup. Desktop
 shows the last 8 KiB of stderr when the managed gateway exits unexpectedly.
 The webview has no shell or filesystem plugin permissions.
 
@@ -129,4 +135,6 @@ frontend checks now run from this package; native tests are still run locally.
 UI navigation discards cancelled native query results; a database read already
 in progress finishes on a blocking worker rather than interrupting SQLite.
 
-Appearance is available at the bottom of the sidebar: System follows the operating system, while Light and Dark override it. The preference is saved locally and applies to every page, including Activity.
+Appearance is available in the window toolbar. System follows the operating
+system, while Light and Dark override it. The preference is saved locally and
+applies to every tab.

@@ -25,15 +25,33 @@ const LAUNCHER_GRACE: Duration = Duration::from_secs(40);
 /// Use a short path for macOS Unix sockets. Configuration identity is stable
 /// across binary versions, and explicit config paths keep test homes isolated.
 pub fn runtime_dir(config_path: &Path) -> Result<PathBuf> {
-  resolve_runtime_dir(config_path, true)
+  let (path, uid) = runtime_dir_path(config_path)?;
+  match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+    Ok(()) => {}
+    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+    Err(error) => return Err(error.into()),
+  }
+  validate_runtime_dir(&path, uid, &std::fs::symlink_metadata(&path)?)?;
+  Ok(path)
 }
 
 /// Locate an existing private runtime directory without creating it.
 pub fn existing_runtime_dir(config_path: &Path) -> Result<PathBuf> {
-  resolve_runtime_dir(config_path, false)
+  find_runtime_dir(config_path)?.context("frontend runtime directory is missing")
 }
 
-fn resolve_runtime_dir(config_path: &Path, create: bool) -> Result<PathBuf> {
+/// Return `None` when the configuration has no private runtime directory.
+pub fn find_runtime_dir(config_path: &Path) -> Result<Option<PathBuf>> {
+  let (path, uid) = runtime_dir_path(config_path)?;
+  match std::fs::symlink_metadata(&path) {
+    Ok(metadata) => validate_runtime_dir(&path, uid, &metadata)?,
+    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+    Err(error) => return Err(error.into()),
+  }
+  Ok(Some(path))
+}
+
+fn runtime_dir_path(config_path: &Path) -> Result<(PathBuf, libc::uid_t)> {
   let config_path = std::fs::canonicalize(config_path)?;
   let mut hash = 0xcbf29ce484222325_u64;
   for byte in config_path.as_os_str().as_encoded_bytes() {
@@ -41,21 +59,16 @@ fn resolve_runtime_dir(config_path: &Path, create: bool) -> Result<PathBuf> {
   }
   // SAFETY: geteuid has no preconditions and does not modify process state.
   let uid = unsafe { libc::geteuid() };
-  let path = PathBuf::from(format!("/tmp/tokn-gateway-{uid}-{hash:016x}"));
-  if create {
-    match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-      Ok(()) => {}
-      Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-      Err(error) => return Err(error.into()),
-    }
-  }
-  let metadata = std::fs::symlink_metadata(&path)?;
+  Ok((PathBuf::from(format!("/tmp/tokn-gateway-{uid}-{hash:016x}")), uid))
+}
+
+fn validate_runtime_dir(path: &Path, uid: libc::uid_t, metadata: &std::fs::Metadata) -> Result<()> {
   anyhow::ensure!(
     metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o077 == 0,
     "frontend runtime directory {} must be owned by this user and private (0700)",
     path.display()
   );
-  Ok(path)
+  Ok(())
 }
 
 /// Keep the child's stdin open until shutdown. Its stdout acknowledges worker registration.

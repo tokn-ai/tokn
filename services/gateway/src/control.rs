@@ -9,6 +9,8 @@ pub use worker::WorkerAttachment;
 use crate::supervision::FrontendOwner;
 use anyhow::{Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::io::ErrorKind;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +19,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokn_router::ipc::{WorkerEndpoint, WorkerPool};
-use tokn_router::routing::{AbTestStatus, RolloutPolicy, RoutingControl};
+use tokn_router::routing::{AbTestStatus, RolloutPolicy, RoutingControl, WorkerStatus};
 use tokn_router::v2::{AdminReloader, ReloadError, ReloadReport};
 
 // Optional capabilities extend control v2 without excluding older worker binaries.
@@ -42,10 +44,19 @@ pub struct FrontendInfo<S> {
   pub args: S,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeStatus {
+  pub frontend_pid: u32,
+  pub main_worker_id: Option<String>,
+  pub workers: Vec<WorkerStatus>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum ControlRequest {
   Inspect,
+  RuntimeStatus,
   Reload,
   AbTestStatus,
   Retire,
@@ -68,6 +79,7 @@ fn is_false(value: &bool) -> bool {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 enum ControlReply {
   Info { info: serde_json::Value },
+  RuntimeStatus { report: RuntimeStatus },
   Reloaded { generation: u64, accounts: usize },
   AbTest { ab_test: Option<AbTestStatus> },
   Registered,
@@ -115,6 +127,55 @@ async fn read_ab_test_status(path: &Path) -> Result<Option<AbTestStatus>> {
   })
   .await
   .context("frontend A/B status timed out")?
+}
+
+/// Read the frontend and worker state without loading configuration or creating runtime files.
+pub async fn runtime_status(config_path: &Path) -> Result<Option<RuntimeStatus>> {
+  let Some(dir) = crate::supervision::find_runtime_dir(config_path).context("locate the frontend runtime directory")?
+  else {
+    return Ok(None);
+  };
+  read_runtime_status(&control_socket_path(&dir)).await
+}
+
+async fn read_runtime_status(path: &Path) -> Result<Option<RuntimeStatus>> {
+  let metadata = match tokio::fs::symlink_metadata(path).await {
+    Ok(metadata) => metadata,
+    Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+    Err(error) => return Err(error).context("inspect the frontend control socket"),
+  };
+  anyhow::ensure!(
+    metadata.file_type().is_socket(),
+    "frontend control path is not a Unix socket"
+  );
+
+  tokio::time::timeout(Duration::from_secs(2), async {
+    let mut stream = UnixStream::connect(path)
+      .await
+      .context("connect to the frontend control socket")?;
+    let peer = stream
+      .peer_cred()
+      .context("identify the frontend control socket peer")?;
+    write_message(&mut stream, &ControlRequest::RuntimeStatus).await?;
+    let reply = read_message(&mut BufReader::new(stream))
+      .await
+      .context("read the frontend runtime status")?;
+    match reply {
+      ControlReply::RuntimeStatus { report } => {
+        anyhow::ensure!(
+          report.frontend_pid > 0
+            && peer
+              .pid()
+              .is_none_or(|pid| u32::try_from(pid) == Ok(report.frontend_pid)),
+          "frontend runtime status PID does not match its control socket peer"
+        );
+        Ok(Some(report))
+      }
+      _ => anyhow::bail!("invalid frontend runtime status response"),
+    }
+  })
+  .await
+  .context("frontend runtime status timed out")?
 }
 
 /// Ask the running frontend to reload the configuration it started with.
@@ -206,6 +267,15 @@ impl ControlHost {
       ControlRequest::AbTestStatus => {
         let ab_test = pool.status().ab_test;
         write_message(stream.get_mut(), &ControlReply::AbTest { ab_test }).await
+      }
+      ControlRequest::RuntimeStatus => {
+        let report = pool.routing_snapshot();
+        let report = RuntimeStatus {
+          frontend_pid: std::process::id(),
+          main_worker_id: report.main_worker_id,
+          workers: report.workers,
+        };
+        write_message(stream.get_mut(), &ControlReply::RuntimeStatus { report }).await
       }
       ControlRequest::Inspect => {
         write_message(

@@ -9,7 +9,7 @@ use tokn_config::{
   files::{ConfigFragments, LegacyConfigSnapshot},
   ConfigSchema,
 };
-use tokn_policy::ListenerPlan;
+use tokn_policy::{ClientAuthPlan, ListenerKind, ListenerPlan};
 use toml_edit::DocumentMut;
 
 mod routing;
@@ -28,6 +28,20 @@ pub struct RoutingDocument {
   pub overview_error: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct GatewayConfiguration {
+  pub config_path: String,
+  pub listeners: Vec<GatewayListener>,
+}
+
+#[derive(Serialize)]
+pub struct GatewayListener {
+  id: String,
+  kind: &'static str,
+  address: String,
+  client_auth: Option<&'static str>,
+}
+
 pub fn path() -> Result<PathBuf> {
   // An environment override supports isolated local testing without exposing
   // arbitrary filesystem writes to the webview.
@@ -40,6 +54,47 @@ pub fn path() -> Result<PathBuf> {
 
 pub fn load() -> Result<tokn_config::SchemaConfig> {
   Ok(tokn_config::load_config(Some(&path()?))?)
+}
+
+pub fn gateway_configuration() -> Result<GatewayConfiguration> {
+  let path = path()?;
+  let config = tokn_config::load_config(Some(&path))?;
+  let listeners = match config {
+    tokn_config::SchemaConfig::Legacy(loaded) => {
+      let server = &loaded.config.server;
+      let address = server.host.parse().map_or_else(
+        |_| format!("{}:{}", server.host, server.port),
+        |ip| SocketAddr::new(ip, server.port).to_string(),
+      );
+      vec![GatewayListener {
+        id: "api".into(),
+        kind: "llm_api",
+        address,
+        client_auth: None,
+      }]
+    }
+    tokn_config::SchemaConfig::V2 { config, .. } => config
+      .gateway()
+      .listeners()
+      .iter()
+      .map(|(id, listener)| GatewayListener {
+        id: id.to_string(),
+        kind: match listener.kind() {
+          ListenerKind::LlmApi => "llm_api",
+          ListenerKind::ForwardProxy => "forward_proxy",
+        },
+        address: listener.bind().to_string(),
+        client_auth: Some(match listener.client_auth() {
+          ClientAuthPlan::None => "none",
+          ClientAuthPlan::LocalKeys => "local_keys",
+        }),
+      })
+      .collect(),
+  };
+  Ok(GatewayConfiguration {
+    config_path: path.display().to_string(),
+    listeners,
+  })
 }
 
 pub fn address() -> Result<SocketAddr> {

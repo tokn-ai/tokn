@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  ArrowRight,
-  Check,
   ArrowLeft,
+  ArrowRight,
   FileCode2,
   Info,
+  LoaderCircle,
   RefreshCw,
   Save,
 } from "lucide-react";
@@ -20,6 +20,7 @@ type ApplyState = "unknown" | "pending" | "applied" | "unconfirmed";
 
 export function Routing() {
   const resource = useResource(api.routing);
+  const page = useRef<HTMLDivElement>(null);
   const [draft, setDraft] = useState("");
   const [operation, setOperation] = useState<"saving" | "applying" | null>(
     null,
@@ -27,7 +28,7 @@ export function Routing() {
   const [apply_state, setApplyState] = useState<ApplyState>("unknown");
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const [view, setView] = useState<"browse" | "advanced">("browse");
+  const [view, setView] = useState<"browse" | "editor">("browse");
   const [confirm_reload, setConfirmReload] = useState(false);
 
   useEffect(() => {
@@ -39,42 +40,27 @@ export function Routing() {
   const dirty = !!resource.data && draft !== resource.data.routing_toml;
   const busy = operation !== null;
   const document = resource.data;
-  const [status_title, status_description] = (() => {
-    if (operation === "saving")
-      return [
-        "Validating and saving",
-        "Checking the policy before writing it to disk.",
-      ];
-    if (operation === "applying")
-      return [
-        "Applying to gateway",
-        "Waiting for the gateway to confirm the reload.",
-      ];
-    if (resource.loading)
-      return [
-        "Loading configuration",
-        "Reading your routing policy from disk.",
-      ];
-    if (!document)
-      return ["Configuration unavailable", "Reload from disk to try again."];
-    if (resource.error)
-      return [
-        "Reload failed",
-        "Showing the last loaded policy. Your draft is retained.",
-      ];
-    if (dirty) return ["Unsaved changes", "Validate and save before applying."];
+  const editing = view === "editor";
+
+  useEffect(() => {
+    if (editing) page.current?.scrollIntoView({ block: "start" });
+  }, [editing]);
+
+  const status = (() => {
+    if (operation === "saving") return "Validating and saving…";
+    if (operation === "applying") return "Applying to gateway…";
+    if (resource.loading) return "Reading configuration…";
+    if (resource.error) return "Showing the last loaded policy";
+    if (dirty) return editing ? "Unsaved changes" : "Unsaved editor draft";
     switch (apply_state) {
       case "pending":
-        return [
-          "Saved · apply pending",
-          "Apply to reload the running gateway.",
-        ];
+        return "Saved to disk · ready to apply";
       case "applied":
-        return ["Gateway reloaded", "The last reload completed successfully."];
+        return message || "Gateway reloaded";
       case "unconfirmed":
-        return ["Saved · apply unconfirmed", "The saved file remains on disk."];
+        return "Saved to disk · apply unconfirmed";
       case "unknown":
-        return ["Saved on disk", "Runtime configuration has not been checked."];
+        return "Saved configuration";
     }
   })();
 
@@ -86,9 +72,6 @@ export function Routing() {
     try {
       resource.setData(await api.saveRouting(document, draft));
       setApplyState("pending");
-      setMessage(
-        "Validated and saved to disk. Apply to the running gateway, or use this configuration on its next start.",
-      );
     } catch (error) {
       setError(String(error));
     } finally {
@@ -122,125 +105,142 @@ export function Routing() {
   }
 
   return (
-    <div className="routing-page">
-      <PageHeading
-        eyebrow="GATEWAY CONFIGURATION"
-        title="Routing"
-        description="Choose how requests reach your providers."
-      >
+    <div className="routing-page" ref={page}>
+      <PageHeading title="Routing">
         <div className="actions routing-page-actions">
           <button
             type="button"
             className="routing-refresh"
             disabled={busy || resource.loading}
+            aria-label="Reload configuration from disk"
+            title="Reload configuration from disk"
             onClick={() =>
               dirty ? setConfirmReload(true) : void readFromDisk()
             }
           >
-            <RefreshCw size={15} />
-            Reload from disk
+            <RefreshCw size={15} aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            disabled={!document || busy || resource.loading}
-            aria-pressed={view === "advanced"}
-            onClick={() => setView(view === "browse" ? "advanced" : "browse")}
-          >
-            {view === "advanced" ? (
-              <ArrowLeft size={15} />
-            ) : (
-              <FileCode2 size={15} />
-            )}
-            {view === "advanced" ? "Back to routes" : "Advanced editor"}
-          </button>
+          {document && (
+            <button
+              type="button"
+              disabled={busy || resource.loading}
+              onClick={() => setView(editing ? "browse" : "editor")}
+            >
+              {editing ? (
+                <ArrowLeft size={15} aria-hidden="true" />
+              ) : (
+                <FileCode2 size={15} aria-hidden="true" />
+              )}
+              {editing ? "Browse policy" : dirty ? "Open draft" : "Edit policy"}
+            </button>
+          )}
         </div>
       </PageHeading>
 
       <ErrorMessage error={error || resource.error} />
-      {message && (
-        <div className="routing-feedback" role="status">
-          <Check size={16} aria-hidden="true" />
-          <span>{message}</span>
-        </div>
-      )}
 
       {!!document?.overlay_paths.length && (
-        <div className="routing-overlay">
-          <Info size={17} aria-hidden="true" />
-          <div>
-            <strong>Configuration fragments can override this policy</strong>
-            <p>
-              The list includes these fragments. Advanced edits only the primary
-              file; fragments load afterwards and may override its profiles and
-              model scores.
-            </p>
-            <details>
-              <summary>
-                Show {document.overlay_paths.length}{" "}
-                {document.overlay_paths.length === 1 ? "fragment" : "fragments"}
-              </summary>
-              <ul>
-                {document.overlay_paths.map((path) => (
-                  <li key={path}>
-                    <code>{path}</code>
-                  </li>
-                ))}
-              </ul>
-            </details>
-          </div>
-        </div>
-      )}
-
-      {dirty && view === "browse" && (
-        <div className="routing-draft-notice" role="status">
-          <span>
-            You have unsaved edits in Advanced. This list shows the saved
-            configuration.
-          </span>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setView("advanced")}
-          >
-            Return to draft
-          </button>
-        </div>
+        <details className="routing-overlay">
+          <summary>
+            <Info size={15} aria-hidden="true" />
+            {document.overlay_paths.length}{" "}
+            {document.overlay_paths.length === 1
+              ? "fragment can"
+              : "fragments can"}{" "}
+            override this policy
+          </summary>
+          <p>
+            The editor changes the primary file. Fragments may override its
+            profiles and model scores.
+          </p>
+          <ul>
+            {document.overlay_paths.map((path) => (
+              <li key={path}>
+                <code>{path}</code>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
       {document ? (
         <>
-          <div hidden={view !== "browse"}>
+          <div className="routing-save-bar">
+            <div className="routing-save-state" role="status">
+              <span
+                className={`routing-state-dot ${dirty || apply_state === "pending" || apply_state === "unconfirmed" ? "routing-state-pending" : apply_state === "applied" ? "routing-state-applied" : ""}`}
+                aria-hidden="true"
+              />
+              {status}
+            </div>
+            <div className="routing-save-actions">
+              {editing && (
+                <button
+                  type="button"
+                  className={dirty ? "primary" : ""}
+                  disabled={busy || !dirty || resource.loading}
+                  onClick={() => void save()}
+                >
+                  {operation === "saving" ? (
+                    <LoaderCircle
+                      size={15}
+                      className="routing-spinning"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Save size={15} aria-hidden="true" />
+                  )}
+                  {operation === "saving" ? "Saving…" : "Validate & save"}
+                </button>
+              )}
+              <button
+                type="button"
+                className={!dirty && apply_state === "pending" ? "primary" : ""}
+                disabled={busy || dirty || resource.loading || !!resource.error}
+                onClick={() => void apply()}
+              >
+                {operation === "applying" ? (
+                  <LoaderCircle
+                    size={15}
+                    className="routing-spinning"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <ArrowRight size={15} aria-hidden="true" />
+                )}
+                {operation === "applying" ? "Applying…" : "Apply to gateway"}
+              </button>
+            </div>
+          </div>
+          <div hidden={editing}>
             {document.overview ? (
               <RoutingBrowser
                 overview={document.overview}
                 schema={document.schema}
                 config_path={document.config_path}
                 disabled={busy || resource.loading}
-                onEdit={() => setView("advanced")}
+                onEdit={() => setView("editor")}
               />
             ) : (
               <div className="routing-overview-unavailable">
                 <h2>Routing summary unavailable</h2>
-                <p>
-                  Your configuration is still available in Advanced. Correct its
-                  policy and save to rebuild this list.
-                </p>
+                <p>Correct and save the policy to rebuild this list.</p>
                 <ErrorMessage
                   error={
                     document.overview_error ||
                     "The saved policy could not be summarized."
                   }
                 />
-                <button type="button" onClick={() => setView("advanced")}>
-                  Open Advanced editor
+                <button type="button" onClick={() => setView("editor")}>
+                  Edit policy
                 </button>
               </div>
             )}
           </div>
-          <div hidden={view !== "advanced"}>
+          <div hidden={!editing}>
             <RoutingEditor
               document={document}
               draft={draft}
-              visible={view === "advanced"}
+              visible={editing}
               disabled={busy || resource.loading}
               onChange={(value) => {
                 setDraft(value);
@@ -251,9 +251,20 @@ export function Routing() {
         </>
       ) : (
         <Empty>
-          {resource.loading
-            ? "Loading routing configuration…"
-            : "Configuration could not be loaded. Reload from disk to try again."}
+          {resource.loading ? (
+            <span className="routing-loading" role="status">
+              <LoaderCircle
+                size={17}
+                className="routing-spinning"
+                aria-hidden="true"
+              />
+              Loading routing configuration…
+            </span>
+          ) : (
+            <button type="button" onClick={() => void readFromDisk()}>
+              <RefreshCw size={15} aria-hidden="true" /> Try again
+            </button>
+          )}
         </Empty>
       )}
       {confirm_reload && (
@@ -282,46 +293,6 @@ export function Routing() {
           </div>
         </Modal>
       )}
-
-      <div className="routing-save-bar">
-        <div className="routing-save-state" role="status">
-          <span
-            className={`routing-state-dot ${dirty || apply_state === "pending" || apply_state === "unconfirmed" ? "routing-state-pending" : ""}`}
-            aria-hidden="true"
-          />
-          <div>
-            <strong>{status_title}</strong>
-            <span>{status_description}</span>
-          </div>
-        </div>
-        <div className="routing-save-actions">
-          <button
-            type="button"
-            disabled={
-              busy || dirty || !document || resource.loading || !!resource.error
-            }
-            onClick={() => void apply()}
-          >
-            {operation === "applying" ? (
-              <RefreshCw size={15} className="routing-spinning" />
-            ) : (
-              <ArrowRight size={15} />
-            )}
-            {operation === "applying" ? "Applying…" : "Apply to gateway"}
-          </button>
-          <button
-            type="button"
-            className="primary"
-            disabled={busy || !dirty || resource.loading}
-            onClick={() => void save()}
-          >
-            <Save size={15} />
-            {operation === "saving"
-              ? "Validating & saving…"
-              : "Validate & save"}
-          </button>
-        </div>
-      </div>
     </div>
   );
 }

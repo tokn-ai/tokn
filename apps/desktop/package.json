@@ -13,7 +13,7 @@
     "format": "prettier --write src scripts *.json *.ts src-tauri/*.json src-tauri/capabilities/*.json",
     "format:check": "prettier --check src scripts *.json *.ts src-tauri/*.json src-tauri/capabilities/*.json",
     "check": "tsc --noEmit",
-    "test": "node --import tsx src/inspect/session-tree.spec.ts && node --import tsx src/inspect/web-search.spec.ts && node --import tsx src/inspect/llm-request-overview.spec.ts && node --import tsx src/lib/inspect-query.spec.ts"
+    "test": "node --import tsx src/inspect/session-tree.spec.ts && node --import tsx src/inspect/web-search.spec.ts && node --import tsx src/inspect/llm-request-overview.spec.ts && node --import tsx src/lib/inspect-query.spec.ts && node --import tsx src/pages/overview/activity-calendar.spec.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
