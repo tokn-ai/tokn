@@ -7,7 +7,25 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokn_core::util::shutdown::ShutdownSignal;
+use tokn_gateway::control::{self, LaunchMode};
 use tokn_gateway::split::{self, ForceShutdown, WorkerRegistration, WorkerSettings};
+
+#[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct FrontendArgs {
+  #[command(flatten)]
+  pub(super) serve: ServeArgs,
+  #[command(subcommand)]
+  pub(super) command: Option<FrontendCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum FrontendCmd {
+  /// Drain and stop the running frontend and its attached workers.
+  Stop,
+  /// Drain the frontend and start a new frontend and foreground worker.
+  Restart,
+}
 
 #[derive(Subcommand, Debug)]
 pub enum WorkerCmd {
@@ -35,20 +53,49 @@ fn runtime_dir(config: Option<&Path>) -> Result<PathBuf> {
   tokn_gateway::supervision::runtime_dir(config.path())
 }
 
+fn config_path(config: Option<&Path>) -> Result<PathBuf> {
+  config
+    .map_or_else(tokn_config::paths::config_path, |path| Ok(path.to_path_buf()))
+    .map_err(Into::into)
+}
+
 pub async fn reload(config: Option<&Path>) -> Result<()> {
-  let path = config.map_or_else(tokn_config::paths::config_path, |path| Ok(path.to_path_buf()))?;
+  let path = config_path(config)?;
   let dir = tokn_gateway::supervision::existing_runtime_dir(&path)
     .context("locate the running frontend for this configuration")?;
-  let report = tokn_gateway::control::reload(&tokn_gateway::control::control_socket_path(&dir)).await?;
+  let report = control::reload(&control::control_socket_path(&dir)).await?;
   println!("Reloaded configuration (generation {})", report.generation);
   Ok(())
 }
 
 pub async fn runtime_status(config: Option<&Path>) -> Result<()> {
-  let path = config.map_or_else(tokn_config::paths::config_path, |path| Ok(path.to_path_buf()))?;
-  let status = tokn_gateway::control::runtime_status(&path).await?;
+  let path = config_path(config)?;
+  let status = control::runtime_status(&path).await?;
   println!("{}", serde_json::to_string(&status)?);
   Ok(())
+}
+
+pub async fn stop_frontend(config: Option<&Path>) -> Result<()> {
+  let path = config_path(config)?;
+  let Some(frontend) = control::running_frontend::<serde_json::Value>(&path).await? else {
+    println!("No frontend is running for this configuration");
+    return Ok(());
+  };
+  frontend.stop().await?;
+  println!("Frontend stopped");
+  Ok(())
+}
+
+pub async fn restart_frontend(config: Option<&Path>) -> Result<()> {
+  let path = config_path(config)?;
+  let frontend = control::running_frontend::<ServeArgs>(&path)
+    .await?
+    .context("no frontend is running for this configuration; start it with `tokn-gateway serve`")?;
+  let mut args = frontend.info.args.clone();
+  args.rollout = RolloutArgs::default();
+  let command = frontend_command(Some(&path), &args)?;
+  frontend.stop().await?;
+  serve_split(Some(&path), &args, LaunchMode::RequireNew, || Ok(command)).await
 }
 
 pub async fn frontend(config: Option<PathBuf>, args: ServeArgs) -> Result<()> {
@@ -116,10 +163,27 @@ async fn run_worker(
 }
 
 pub async fn serve(config: Option<PathBuf>, args: ServeArgs) -> Result<()> {
+  let mode = if args.rollout.ab_test {
+    LaunchMode::RequireExisting
+  } else {
+    LaunchMode::ReuseOrLaunch
+  };
+  serve_split(config.as_deref(), &args, mode, || {
+    frontend_command(config.as_deref(), &args)
+  })
+  .await
+}
+
+async fn serve_split(
+  config: Option<&Path>,
+  args: &ServeArgs,
+  mode: LaunchMode,
+  command: impl FnOnce() -> Result<Command>,
+) -> Result<()> {
   let result = split::serve(
-    || runtime_dir(config.as_deref()),
-    args.rollout.ab_test,
-    || frontend_command(config.as_deref(), &args),
+    || runtime_dir(config),
+    mode,
+    command,
     |frontend: &ServeArgs| {
       anyhow::ensure!(
         !args.with_proxy || frontend.with_proxy,
@@ -127,7 +191,7 @@ pub async fn serve(config: Option<PathBuf>, args: ServeArgs) -> Result<()> {
       );
       registration(false, &args.rollout)
     },
-    async |settings, stop| run_worker(config.clone(), args.no_proxy, settings, stop).await,
+    async |settings, stop| run_worker(config.map(Path::to_path_buf), args.no_proxy, settings, stop).await,
     crate::progress::set_ab_test_status,
   )
   .await;
@@ -191,6 +255,28 @@ mod tests {
   use crate::cli::{Cli, Cmd};
   use clap::Parser;
   use tokn_gateway::control::FrontendInfo;
+
+  #[test]
+  fn frontend_lifecycle_preserves_plain_startup_and_global_config() {
+    let cli = Cli::try_parse_from(["tokn-gateway", "frontend", "--with-proxy"]).unwrap();
+    let Cmd::Frontend(args) = cli.cmd else {
+      panic!("frontend command");
+    };
+    assert!(args.serve.with_proxy);
+    assert!(args.command.is_none());
+
+    let cli = Cli::try_parse_from(["tokn-gateway", "frontend", "stop", "--config", "settings.toml"]).unwrap();
+    assert_eq!(cli.config.as_deref(), Some(Path::new("settings.toml")));
+    assert!(matches!(
+      cli.cmd,
+      Cmd::Frontend(FrontendArgs {
+        command: Some(FrontendCmd::Stop),
+        ..
+      })
+    ));
+    assert!(Cli::try_parse_from(["tokn-gateway", "--config", "settings.toml", "frontend", "restart"]).is_ok());
+    assert!(Cli::try_parse_from(["tokn-gateway", "frontend", "--with-proxy", "stop"]).is_err());
+  }
 
   #[test]
   fn serving_settings_from_older_frontends_default_rollout_options() {

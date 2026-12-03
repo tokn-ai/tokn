@@ -1,6 +1,6 @@
 //! Unix startup, worker attachment, and orderly retirement.
 
-use crate::control::{self, FrontendInfo};
+use crate::control::{self, FrontendInfo, LaunchMode};
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use std::fmt::{Display, Formatter};
@@ -37,7 +37,7 @@ impl std::error::Error for ForceShutdown {}
 /// Discover or start a frontend, then serve requests through the registered worker.
 pub async fn serve<S: DeserializeOwned>(
   resolve_runtime_dir: impl FnOnce() -> Result<PathBuf>,
-  require_existing: bool,
+  mode: LaunchMode,
   command: impl FnOnce() -> Result<Command>,
   registration: impl FnOnce(&S) -> Result<WorkerRegistration>,
   worker: impl AsyncFnOnce(WorkerSettings<S>, watch::Receiver<bool>) -> Result<()>,
@@ -46,7 +46,7 @@ pub async fn serve<S: DeserializeOwned>(
   let mut shutdown = ShutdownSignal::new()?;
   let dir = resolve_runtime_dir()?;
   let Some(control::FrontendLaunch { info, owned }) =
-    control::discover_or_launch(&dir, require_existing, shutdown.recv(), command).await?
+    control::discover_or_launch(&dir, mode, shutdown.recv(), command).await?
   else {
     return Ok(());
   };

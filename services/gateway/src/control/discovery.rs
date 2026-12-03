@@ -15,22 +15,25 @@ use tokio::process::{Child, Command};
 
 pub async fn inspect<S: DeserializeOwned>(path: &Path) -> Result<FrontendInfo<S>> {
   tokio::time::timeout(Duration::from_secs(2), async {
-    let mut stream = UnixStream::connect(path).await?;
-    write_message(&mut stream, &ControlRequest::Inspect).await?;
-    match read_message(&mut BufReader::new(stream)).await? {
-      ControlReply::Info { info } => {
-        let info: FrontendInfo<S> = serde_json::from_value(info)?;
-        anyhow::ensure!(
-          info.protocol_version == CONTROL_PROTOCOL_VERSION,
-          "incompatible frontend control protocol; restart the frontend with this gateway version"
-        );
-        Ok(info)
-      }
-      _ => anyhow::bail!("frontend did not return discovery information"),
-    }
+    inspect_connection(UnixStream::connect(path).await?).await
   })
   .await
   .context("frontend discovery timed out")?
+}
+
+pub(super) async fn inspect_connection<S: DeserializeOwned>(mut stream: UnixStream) -> Result<FrontendInfo<S>> {
+  write_message(&mut stream, &ControlRequest::Inspect).await?;
+  match read_message(&mut BufReader::new(stream)).await? {
+    ControlReply::Info { info } => {
+      let info: FrontendInfo<S> = serde_json::from_value(info)?;
+      anyhow::ensure!(
+        info.protocol_version == CONTROL_PROTOCOL_VERSION,
+        "incompatible frontend control protocol; restart the frontend with this gateway version"
+      );
+      Ok(info)
+    }
+    _ => anyhow::bail!("frontend did not return discovery information"),
+  }
 }
 
 /// Start a frontend only when discovery finds none. A supervised caller can own only its original child.
@@ -39,13 +42,20 @@ pub struct FrontendLaunch<S> {
   pub owned: Option<(Child, ParentLease)>,
 }
 
+#[derive(Clone, Copy)]
+pub enum LaunchMode {
+  ReuseOrLaunch,
+  RequireExisting,
+  RequireNew,
+}
+
 pub fn control_socket_path(dir: &Path) -> PathBuf {
   dir.join("frontend.sock")
 }
 
 pub async fn discover_or_launch<S: DeserializeOwned>(
   dir: &Path,
-  require_existing: bool,
+  mode: LaunchMode,
   shutdown: impl Future<Output = std::io::Result<()>>,
   command: impl FnOnce() -> Result<Command>,
 ) -> Result<Option<FrontendLaunch<S>>> {
@@ -53,6 +63,10 @@ pub async fn discover_or_launch<S: DeserializeOwned>(
   let mut owned = None;
   let control_path = control_socket_path(dir);
   let info = if control_path.exists() {
+    anyhow::ensure!(
+      !matches!(mode, LaunchMode::RequireNew),
+      "another frontend is already using this configuration"
+    );
     anyhow::ensure!(
       parent.is_none(),
       "a frontend already owns this configuration; supervised startup will not replace it"
@@ -66,7 +80,7 @@ pub async fn discover_or_launch<S: DeserializeOwned>(
     }
   } else {
     anyhow::ensure!(
-      !require_existing,
+      !matches!(mode, LaunchMode::RequireExisting),
       "--ab-test requires an existing frontend with one active baseline worker"
     );
     let mut command = command()?;

@@ -1008,75 +1008,273 @@ enabled = false
 }
 
 #[tokio::test]
-async fn frontend_shutdown_finishes_admitted_upload_before_retiring_worker() {
-  for supervised in [false, true] {
-    let home = tempfile::tempdir().unwrap();
-    let path = home.path().join("config.toml");
-    let address = free_address();
-    fs::write(&path, format!(
-      "schema_version = 2\n[defaults]\n[listeners.api]\nkind = 'llm_api'\nbind = '{address}'\nclient_auth = 'none'\n[service.persistence]\nenabled = false\n[service.models]\nenabled = false\n"
-    )).unwrap();
+async fn frontend_stop_drains_and_flushes_with_malformed_config() {
+  exercise_frontend_shutdown_with_admitted_upload(false).await;
+}
 
-    let (mut gateway, mut separate_worker) = if supervised {
-      let mut command = Command::new(env!("CARGO_BIN_EXE_tokn-gateway"));
-      command
-        .arg("--config")
-        .arg(&path)
-        .arg("serve")
-        .env("HOME", home.path())
-        .stderr(fs::File::create(home.path().join("stderr.log")).unwrap())
-        .kill_on_drop(true);
-      tokn_gateway::supervision::supervise(&mut command);
-      let mut child = command.spawn().unwrap();
-      tokio::time::timeout(
-        WAIT,
-        tokn_gateway::supervision::wait_ready(child.stdout.as_mut().unwrap()),
+#[tokio::test]
+async fn supervised_frontend_shutdown_finishes_admitted_upload_before_retiring_worker() {
+  exercise_frontend_shutdown_with_admitted_upload(true).await;
+}
+
+async fn exercise_frontend_shutdown_with_admitted_upload(supervised: bool) {
+  let home = tempfile::tempdir().unwrap();
+  let path = home.path().join("config.toml");
+  let requests_dir = home.path().join("requests");
+  let address = free_address();
+  let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let upstream_address = upstream.local_addr().unwrap();
+  fs::write(
+    &path,
+    format!(
+      r#"
+schema_version = 2
+[listeners.api]
+kind = "llm_api"
+bind = "{address}"
+client_auth = "none"
+[profiles.default]
+route = "relay"
+[routes.relay]
+kind = "relay"
+destination = {{ kind = "fixed_provider", provider = "local" }}
+credentials = {{ kind = "client" }}
+[providers.local]
+driver = "openai"
+base_url = "http://{upstream_address}/v1"
+[service.persistence]
+requests_dir = {requests_dir:?}
+[service.models]
+enabled = false
+[service.logging]
+target = "stderr"
+"#
+    ),
+  )
+  .unwrap();
+
+  let upstream_task = tokio::spawn(async move {
+    let (mut stream, _) = upstream.accept().await.unwrap();
+    read_request(&mut stream).await;
+    let body = r#"{"id":"fixture","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"drained"},"finish_reason":"stop"}]}"#;
+    stream
+      .write_all(
+        format!(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+          body.len()
+        )
+        .as_bytes(),
       )
       .await
-      .unwrap()
       .unwrap();
-      (child, None)
-    } else {
-      let mut gateway = frontend(home.path(), &path);
-      ready_frontend(&mut gateway, address, home.path()).await;
-      let mut worker = start(home.path(), &path);
-      ready(&mut worker, address, home.path()).await;
-      (gateway, Some(worker))
-    };
+  });
+  let (mut gateway, mut separate_worker) = if supervised {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tokn-gateway"));
+    command
+      .arg("--config")
+      .arg(&path)
+      .arg("serve")
+      .env("HOME", home.path())
+      .stderr(fs::File::create(home.path().join("stderr.log")).unwrap())
+      .kill_on_drop(true);
+    tokn_gateway::supervision::supervise(&mut command);
+    let mut child = command.spawn().unwrap();
+    tokio::time::timeout(
+      WAIT,
+      tokn_gateway::supervision::wait_ready(child.stdout.as_mut().unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    (child, None)
+  } else {
+    let mut gateway = frontend(home.path(), &path);
+    ready_frontend(&mut gateway, address, home.path()).await;
+    let mut worker = start(home.path(), &path);
+    ready(&mut worker, address, home.path()).await;
+    (gateway, Some(worker))
+  };
 
-    let mut stream = TcpStream::connect(address).await.unwrap();
-    stream.write_all(format!(
-      "GET /v1/providers HTTP/1.1\r\nHost: {address}\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
-    ).as_bytes()).await.unwrap();
-    // Hyper acknowledges Expect when the ingress handler starts reading the
-    // body. That request still needs its first IPC dispatch after shutdown.
-    let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
-    let mut interim = vec![0; expected.len()];
-    tokio::time::timeout(WAIT, stream.read_exact(&mut interim))
-      .await
-      .unwrap()
-      .unwrap();
-    assert!(interim.eq_ignore_ascii_case(expected));
-    if supervised {
-      drop(gateway.stdin.take());
-    } else {
-      signal(&gateway, "-TERM");
-    }
-    wait_for_closed_listener(address).await;
-    stream.write_all(b"{}").await.unwrap();
-    let mut response = String::new();
-    tokio::time::timeout(WAIT, stream.read_to_string(&mut response))
-      .await
-      .unwrap()
-      .unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-    assert!(tokio::time::timeout(WAIT, gateway.wait())
-      .await
-      .unwrap()
-      .unwrap()
-      .success());
-    if let Some(worker) = separate_worker.as_mut() {
-      assert_clean_exit(worker, home.path()).await;
-    }
+  let mut stream = TcpStream::connect(address).await.unwrap();
+  let body = r#"{"model":"fixture","messages":[]}"#;
+  stream
+    .write_all(
+      format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nX-Request-Id: stop-fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        body.len()
+      )
+      .as_bytes(),
+    )
+    .await
+    .unwrap();
+  // Hyper acknowledges Expect when the ingress handler starts reading the
+  // body. That request still needs its first IPC dispatch after shutdown.
+  let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
+  let mut interim = vec![0; expected.len()];
+  tokio::time::timeout(WAIT, stream.read_exact(&mut interim))
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(interim.eq_ignore_ascii_case(expected));
+
+  let mut stop = if supervised {
+    drop(gateway.stdin.take());
+    None
+  } else {
+    fs::write(&path, "[malformed").unwrap();
+    Some(start_command(home.path(), &path, &["frontend", "stop"], "stop.log"))
+  };
+  wait_for_closed_listener(address).await;
+  if let Some(stop) = &mut stop {
+    assert!(
+      stop.try_wait().unwrap().is_none(),
+      "stop must wait for the admitted upload"
+    );
   }
+  if let Some(worker) = &mut separate_worker {
+    assert!(
+      worker.try_wait().unwrap().is_none(),
+      "the upload still needs worker dispatch"
+    );
+  }
+
+  stream.write_all(body.as_bytes()).await.unwrap();
+  let mut response = String::new();
+  tokio::time::timeout(WAIT, stream.read_to_string(&mut response))
+    .await
+    .unwrap()
+    .unwrap();
+  assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+  assert!(response.contains("drained"), "{response}");
+  upstream_task.await.unwrap();
+
+  let gateway_status = tokio::time::timeout(WAIT, async {
+    if let Some(stop) = &mut stop {
+      tokio::select! {
+        biased;
+        status = gateway.wait() => status.unwrap(),
+        _ = stop.wait() => gateway.try_wait().unwrap().expect("stop returned before the frontend exited"),
+      }
+    } else {
+      gateway.wait().await.unwrap()
+    }
+  })
+  .await
+  .unwrap();
+  assert!(gateway_status.success());
+  if let Some(worker) = &mut separate_worker {
+    assert_clean_exit(worker, home.path()).await;
+  }
+  let row = tokn_persistence::read_request_row(&requests_dir, "stop-fixture")
+    .unwrap()
+    .expect("flushed request");
+  assert_eq!(row["inbound_req_method"], "POST");
+  assert!(row["ctx_json"]["latency_ms"].is_number());
+
+  if let Some(mut stop) = stop {
+    let status = tokio::time::timeout(WAIT, stop.wait()).await.unwrap().unwrap();
+    assert!(
+      status.success(),
+      "{}",
+      fs::read_to_string(home.path().join("stop.log")).unwrap()
+    );
+    let mut stop_again = start_command(home.path(), &path, &["frontend", "stop"], "stop-again.log");
+    let status = tokio::time::timeout(WAIT, stop_again.wait()).await.unwrap().unwrap();
+    assert!(
+      status.success(),
+      "{}",
+      fs::read_to_string(home.path().join("stop-again.log")).unwrap()
+    );
+  }
+}
+
+#[tokio::test]
+async fn frontend_restart_preflights_config_and_preserves_legacy_proxy_listener() {
+  let home = tempfile::tempdir().unwrap();
+  let path = home.path().join("config.toml");
+  let address = free_address();
+  let proxy = free_address();
+  let source = format!(
+    r#"
+[server]
+host = "127.0.0.1"
+port = {}
+[proxy_mode]
+host = "127.0.0.1"
+port = {}
+[logging]
+target = "stderr"
+ansi = false
+[db]
+enabled = false
+"#,
+    address.port(),
+    proxy.port()
+  );
+  fs::write(&path, &source).unwrap();
+  let auth_path = home.path().join(".tokn/router/auth.yaml");
+  let mut auth = tokn_auth::AuthStore::load(Some(&auth_path), None).unwrap();
+  auth.upsert(toml::from_str("id = 'fixture'\nprovider = 'openai'\napi_key = 'not-a-real-key'").unwrap());
+  auth.save().unwrap();
+  let mut frontend = start_command(home.path(), &path, &["frontend", "--with-proxy"], "frontend-stderr.log");
+  ready_frontend(&mut frontend, address, home.path()).await;
+  let mut worker = start(home.path(), &path);
+  ready(&mut worker, address, home.path()).await;
+  let old_frontend_pid = frontend.id().unwrap();
+  let old_worker_id = workers(address).await["main_worker_id"].clone();
+  assert!(old_worker_id.is_string());
+
+  fs::write(&path, "[malformed").unwrap();
+  let mut invalid = start_command(home.path(), &path, &["frontend", "restart"], "invalid-restart.log");
+  assert!(!tokio::time::timeout(WAIT, invalid.wait())
+    .await
+    .unwrap()
+    .unwrap()
+    .success());
+  assert!(
+    frontend.try_wait().unwrap().is_none(),
+    "bad config must preserve the frontend"
+  );
+  assert_eq!(workers(address).await["main_worker_id"], old_worker_id);
+  assert!(TcpStream::connect(proxy).await.is_ok());
+
+  fs::write(&path, &source).unwrap();
+  let mut replacement = start_command(home.path(), &path, &["frontend", "restart"], "restart.log");
+  assert!(tokio::time::timeout(WAIT, frontend.wait())
+    .await
+    .unwrap()
+    .unwrap()
+    .success());
+  assert_clean_exit(&mut worker, home.path()).await;
+
+  let replacement_frontend = tokio::time::timeout(WAIT, async {
+    loop {
+      let log = fs::read_to_string(home.path().join("restart.log")).unwrap();
+      assert!(replacement.try_wait().unwrap().is_none(), "{log}");
+      if let Ok(Some(status)) = tokn_gateway::control::runtime_status(&path).await {
+        assert_ne!(status.frontend_pid, old_frontend_pid);
+        return IndependentFrontend(status.frontend_pid);
+      }
+      tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+  })
+  .await
+  .unwrap();
+  ready(&mut replacement, address, home.path()).await;
+  let report = workers(address).await;
+  assert_eq!(report["workers"].as_array().unwrap().len(), 1);
+  assert_ne!(report["main_worker_id"], old_worker_id);
+  assert!(
+    TcpStream::connect(proxy).await.is_ok(),
+    "restart must preserve --with-proxy"
+  );
+
+  drop(replacement_frontend);
+  assert!(tokio::time::timeout(WAIT, replacement.wait())
+    .await
+    .unwrap()
+    .unwrap()
+    .success());
+  wait_for_closed_listener(address).await;
+  wait_for_closed_listener(proxy).await;
 }
