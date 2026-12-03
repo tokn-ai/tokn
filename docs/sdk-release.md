@@ -62,8 +62,8 @@ source_sha=$(git rev-parse "$source_ref")
 release_tag=$(git show "$source_ref:VERSION")
 release_version=$(printf '%s' "$release_tag" | cut -c2-)
 
-gh workflow run release-python.yml --repo tokn-ai/tokn --ref "$source_ref" -f publish=false
-gh workflow run release-npm.yml --repo tokn-ai/tokn --ref "$source_ref" -f publish=false
+gh workflow run release-python.yml --repo tokn-ai/tokn-gateway --ref "$source_ref" -f publish=false
+gh workflow run release-npm.yml --repo tokn-ai/tokn-gateway --ref "$source_ref" -f publish=false
 ~~~
 
 For build-only runs, the version input may be left empty; both workflows
@@ -78,9 +78,9 @@ conclusion is success. Use the databaseId for the reviewed run in the commands
 below. Run IDs can differ between the two workflows.
 
 ~~~sh
-gh run list --repo tokn-ai/tokn --workflow release-python.yml --limit 20 \
+gh run list --repo tokn-ai/tokn-gateway --workflow release-python.yml --limit 20 \
   --json databaseId,headSha,status,conclusion
-gh run list --repo tokn-ai/tokn --workflow release-npm.yml --limit 20 \
+gh run list --repo tokn-ai/tokn-gateway --workflow release-npm.yml --limit 20 \
   --json databaseId,headSha,status,conclusion
 
 python_run=REPLACE_WITH_PYTHON_RUN_ID
@@ -88,15 +88,15 @@ npm_run=REPLACE_WITH_NPM_RUN_ID
 release_dir=$(mktemp -d "/tmp/tokn-sdk-$release_version.XXXXXX")
 mkdir "$release_dir/python" "$release_dir/npm"
 
-gh run download "$python_run" --repo tokn-ai/tokn \
+gh run download "$python_run" --repo tokn-ai/tokn-gateway \
   --name python-wheel-linux-x64 --dir "$release_dir/python"
-gh run download "$python_run" --repo tokn-ai/tokn \
+gh run download "$python_run" --repo tokn-ai/tokn-gateway \
   --name python-wheel-macos-arm64 --dir "$release_dir/python"
-gh run download "$python_run" --repo tokn-ai/tokn \
+gh run download "$python_run" --repo tokn-ai/tokn-gateway \
   --name python-wheel-windows-x64 --dir "$release_dir/python"
-gh run download "$python_run" --repo tokn-ai/tokn \
+gh run download "$python_run" --repo tokn-ai/tokn-gateway \
   --name python-sdist --dir "$release_dir/python"
-gh run download "$npm_run" --repo tokn-ai/tokn \
+gh run download "$npm_run" --repo tokn-ai/tokn-gateway \
   --name npm-packages --dir "$release_dir/npm"
 ~~~
 
@@ -165,7 +165,7 @@ incorrect published file requires a new version.
 ## Optional trusted publishing
 
 Manual publication needs no GitHub publishing environment. For automated
-publication, configure trusted publishers for owner tokn-ai, repository tokn,
+publication, configure trusted publishers for owner tokn-ai, repository tokn-gateway,
 with these workflow and environment pairs:
 
 | Registry | Workflow | GitHub environment |
@@ -180,9 +180,9 @@ explicit matching version enables publication after all artifact tests pass.
 Do not run an automated publication for a version already published manually.
 
 ~~~sh
-gh workflow run release-python.yml --repo tokn-ai/tokn --ref "$source_ref" \
+gh workflow run release-python.yml --repo tokn-ai/tokn-gateway --ref "$source_ref" \
   -f version="$release_version" -f publish=true
-gh workflow run release-npm.yml --repo tokn-ai/tokn --ref "$source_ref" \
+gh workflow run release-npm.yml --repo tokn-ai/tokn-gateway --ref "$source_ref" \
   -f version="$release_version" -f publish=true
 ~~~
 

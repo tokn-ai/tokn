@@ -28,8 +28,8 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://tokn-ai.dev"
-Repository = "https://github.com/tokn-ai/tokn"
-Issues = "https://github.com/tokn-ai/tokn/issues"
+Repository = "https://github.com/tokn-ai/tokn-gateway"
+Issues = "https://github.com/tokn-ai/tokn-gateway/issues"
 
 [tool.maturin]
 module-name = "tokn_requests._native"

@@ -62,7 +62,7 @@
   "homepage": "https://tokn-ai.dev",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/tokn-ai/tokn.git",
+    "url": "git+https://github.com/tokn-ai/tokn-gateway.git",
     "directory": "bindings/typescript"
   },
   "license": "MIT",

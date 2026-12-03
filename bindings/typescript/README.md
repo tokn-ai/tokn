@@ -212,7 +212,7 @@ and recovery steps.
 npm trusted publishing requires each package to already exist. Register a GitHub
 trusted publisher for **each** of `@tokn-ai/requests`,
 `@tokn-ai/requests-darwin-arm64`, `@tokn-ai/requests-linux-x64-gnu`, and
-`@tokn-ai/requests-win32-x64-msvc`, with repository `tokn-ai/tokn`, workflow filename
+`@tokn-ai/requests-win32-x64-msvc`, with repository `tokn-ai/tokn-gateway`, workflow filename
 `release-npm.yml`, environment `npm`, and direct `npm publish` allowed. Configure
 the `npm` GitHub environment's release protections. Set `publish` true with an
 explicit version matching `VERSION` only after review; publication runs only
