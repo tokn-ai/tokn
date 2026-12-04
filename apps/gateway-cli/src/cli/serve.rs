@@ -170,7 +170,7 @@ impl RuntimeSource {
         (auth_path, args)
       }
     };
-    let config_identity = path.canonicalize().map_err(invalid_reload)?;
+    let config_identity = tokn_gateway::supervision::config_identity(path).map_err(invalid_reload)?;
     let auth_identity = std::path::absolute(auth_path).map_err(invalid_reload)?;
     serde_json::to_writer(
       &mut source,
@@ -225,7 +225,7 @@ impl RuntimeSource {
     }
   }
 
-  fn config_path(&self) -> &std::path::Path {
+  pub(super) fn config_path(&self) -> &std::path::Path {
     match self {
       Self::NativeV2 { config_path, .. } | Self::ProjectedLegacy { config_path, .. } => config_path,
     }

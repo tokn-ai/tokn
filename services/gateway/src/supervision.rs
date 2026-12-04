@@ -51,8 +51,26 @@ pub fn find_runtime_dir(config_path: &Path) -> Result<Option<PathBuf>> {
   Ok(Some(path))
 }
 
+/// Resolve the primary config path even when the gateway is using defaults.
+/// Resolving existing ancestors keeps the identity stable when a file is added.
+pub fn config_identity(path: &Path) -> Result<PathBuf> {
+  let context = || format!("resolve configuration path {}", path.display());
+  let absolute = std::path::absolute(path).with_context(context)?;
+  let mut ancestor = absolute.as_path();
+  loop {
+    match ancestor.canonicalize() {
+      Ok(resolved) if ancestor == absolute => return Ok(resolved),
+      Ok(resolved) => return Ok(resolved.join(absolute.strip_prefix(ancestor)?)),
+      Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        ancestor = ancestor.parent().ok_or(error).with_context(context)?;
+      }
+      Err(error) => return Err(error).with_context(context),
+    }
+  }
+}
+
 fn runtime_dir_path(config_path: &Path) -> Result<(PathBuf, libc::uid_t)> {
-  let config_path = std::fs::canonicalize(config_path)?;
+  let config_path = config_identity(config_path)?;
   let mut hash = 0xcbf29ce484222325_u64;
   for byte in config_path.as_os_str().as_encoded_bytes() {
     hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
