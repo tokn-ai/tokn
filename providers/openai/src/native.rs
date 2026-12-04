@@ -31,7 +31,22 @@ pub fn inject_credentials(headers: &mut HeaderMap, _endpoint: Endpoint, credenti
 }
 
 /// Apply the provider's request-body contract independently of transport.
-pub fn transform_input(_endpoint: Endpoint, body: Value) -> Value {
+pub fn transform_input(endpoint: Endpoint, body: Value) -> Value {
+  transform_input_for_base_url(OPENAI_BASE_URL, endpoint, body)
+}
+
+/// Apply OpenAI-specific controls only when using the official API base URL.
+pub fn transform_input_for_base_url(base_url: &str, endpoint: Endpoint, mut body: Value) -> Value {
+  if endpoint == Endpoint::ChatCompletions && base_url.trim_end_matches('/') == OPENAI_BASE_URL {
+    if let Some(obj) = body.as_object_mut() {
+      // Some clients send several reasoning dialects with the native effort.
+      if obj.get("reasoning_effort").is_some_and(Value::is_string) {
+        obj.remove("thinking");
+        obj.remove("enable_thinking");
+        obj.remove("reasoning");
+      }
+    }
+  }
   body
 }
 
@@ -62,7 +77,7 @@ pub fn prepare_with_policy(
 ) -> Result<PreparedRequest, PrepareError> {
   validate_credential(credential)?;
   let segments = operation_segments(endpoint, base_url).ok_or(PrepareError::UnsupportedEndpoint(endpoint))?;
-  let body = transform_input(endpoint, body);
+  let body = transform_input_for_base_url(base_url, endpoint, body);
   inject_credentials(&mut headers, endpoint, credential);
   headers.insert(&CONTENT_TYPE, HeaderValue::from_static("application/json"));
   headers.insert(
@@ -214,6 +229,41 @@ pub fn normalize_codex_headers(
 mod tests {
   use super::*;
   use serde_json::json;
+
+  #[test]
+  fn openai_chat_keeps_native_effort_from_requests_with_multiple_reasoning_dialects() {
+    let body = json!({
+      "model": "gpt-6-luna",
+      "messages": [{"role": "user", "content": "Hello"}],
+      "reasoning_effort": "high",
+      "reasoning": {"effort": "high"},
+      "thinking": {"type": "enabled"},
+      "enable_thinking": true,
+      "stream": true
+    });
+    let prepared = prepare(
+      "https://api.openai.com/v1/",
+      Endpoint::ChatCompletions,
+      body.clone(),
+      "test-key",
+      HeaderMap::new(),
+    )
+    .unwrap();
+    assert_eq!(
+      serde_json::from_slice::<Value>(&prepared.body).unwrap(),
+      json!({
+        "model": "gpt-6-luna",
+        "messages": [{"role": "user", "content": "Hello"}],
+        "reasoning_effort": "high",
+        "stream": true
+      })
+    );
+    assert_eq!(
+      transform_input_for_base_url("https://custom.example/v1", Endpoint::ChatCompletions, body.clone()),
+      body
+    );
+    assert_eq!(transform_input(Endpoint::Responses, body.clone()), body);
+  }
 
   #[test]
   fn native_preparation_preserves_prefix_and_credentials() {

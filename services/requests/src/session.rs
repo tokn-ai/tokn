@@ -734,8 +734,9 @@ impl<T: Transport, C: Clock, E: Events> Session<T, C, E> {
       self.input.generation_options.as_ref(),
     )
     .map_err(|error| Error::new("convert_request", &error).with_kind(ErrorKind::Preparation(error)))?;
-    let mut body = native::transform_body(
+    let mut body = native::transform_body_for_base_url(
       binding.driver.as_str(),
+      &binding.base_url,
       resolved.endpoint,
       body,
       metadata.reasoning_supported,
