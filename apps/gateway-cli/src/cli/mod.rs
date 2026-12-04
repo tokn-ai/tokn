@@ -64,9 +64,9 @@ pub enum Cmd {
   #[cfg(unix)]
   #[command(hide = true)]
   RuntimeStatus,
-  /// Run fixed public listeners and accept workers from any gateway version.
+  /// Start, stop, or restart the Unix frontend.
   #[cfg(unix)]
-  Frontend(serve::ServeArgs),
+  Frontend(lifecycle::FrontendArgs),
   /// Manage request execution workers.
   #[cfg(unix)]
   #[command(subcommand)]
@@ -113,6 +113,10 @@ impl Cli {
           .await
           .map_err(Error::from)
       }
+      Cmd::Frontend(lifecycle::FrontendArgs {
+        command: Some(lifecycle::FrontendCmd::Stop),
+        ..
+      }) => return lifecycle::stop_frontend(cfg_path.as_deref()).await.map_err(Error::from),
       _ => {}
     }
     if matches!(&self.cmd, Cmd::Config(args) if args.requires_pristine_startup()) {
@@ -145,7 +149,11 @@ impl Cli {
       #[cfg(unix)]
       Cmd::Reload | Cmd::RuntimeStatus => unreachable!("runtime control is dispatched before configuration startup"),
       #[cfg(unix)]
-      Cmd::Frontend(a) => lifecycle::frontend(cfg_path, a).await,
+      Cmd::Frontend(args) => match args.command {
+        None => lifecycle::frontend(cfg_path, args.serve).await,
+        Some(lifecycle::FrontendCmd::Restart) => lifecycle::restart_frontend(cfg_path.as_deref()).await,
+        Some(lifecycle::FrontendCmd::Stop) => unreachable!("stop is dispatched before configuration startup"),
+      },
       #[cfg(unix)]
       Cmd::Worker(c) => lifecycle::worker(cfg_path, c).await,
       Cmd::Proxy(a) => proxy::run(cfg_path, a).await,

@@ -1,9 +1,11 @@
 //! Frontend discovery and the private, versioned worker control protocol.
 
 mod discovery;
+mod lifecycle;
 mod worker;
 
-pub use discovery::{control_socket_path, discover_or_launch, inspect, FrontendLaunch};
+pub use discovery::{control_socket_path, discover_or_launch, inspect, FrontendLaunch, LaunchMode};
+pub use lifecycle::{running_frontend, RunningFrontend};
 pub use worker::WorkerAttachment;
 
 use crate::supervision::FrontendOwner;

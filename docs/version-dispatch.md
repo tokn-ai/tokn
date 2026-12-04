@@ -47,13 +47,29 @@ tokn-gateway serve --with-proxy
 `serve` starts an independent frontend process if none exists, then runs an
 attached worker in the foreground. If a frontend already exists, it reuses it
 and starts a replacement worker. The frontend survives worker retirement and
-worker Ctrl-C. To stop the whole service, signal the frontend process; its PID
-is logged when `serve` starts or reuses it. An automatically started frontend
-writes output to `frontend.log` beside its control socket, whose directory is
-also logged during startup.
+worker Ctrl-C. An automatically started frontend writes output to
+`frontend.log` beside its control socket, whose directory is logged during
+startup.
 
 Native v2 configs declare their listeners directly. Use `frontend` or `serve`
 without `--with-proxy`; `worker start` needs no listener flags for either schema.
+
+On macOS and Linux, use the same `--config` path as the running frontend to
+stop or restart it. `tokn-gateway frontend stop` requests graceful shutdown
+and waits for the frontend process to exit. The frontend drains admitted
+requests and flushes persistence during shutdown. The command also succeeds
+if the frontend is already stopped. The frontend's PID is logged when
+`serve` starts or reuses it, and a direct SIGTERM follows the same shutdown path.
+On Linux, these commands use kernel pidfd support to track the frontend process.
+
+`tokn-gateway frontend restart` validates the current config, gracefully stops
+the existing frontend, and starts a fresh frontend with its original listener
+flags. It runs a new worker in the foreground using the same configuration,
+just like `serve`.
+Previous workers disconnect during shutdown. Reattach any independently
+configured workers after restarting. The listeners are briefly unavailable
+between the two frontend processes.
+
 To apply routing and frontend policy edits on Unix, run
 `tokn-gateway reload` with the same `--config` path used to start the frontend.
 The command uses the local control socket and works for proxy-only gateways.
