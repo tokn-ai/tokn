@@ -213,6 +213,18 @@ pub fn supports_model_endpoint(_model: &str, endpoint: Endpoint, base_url: &str)
   operation_segments(endpoint, base_url).is_some()
 }
 
+/// Whether a request with function tools requires Responses on the official OpenAI API.
+pub fn requires_responses_for_function_tools(model: &str, base_url: &str, reasoning_enabled: bool) -> bool {
+  if base_url.trim_end_matches('/') != OPENAI_BASE_URL {
+    return false;
+  }
+  match model {
+    "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6.2-astra" | "gpt-6.2-sol" => true,
+    "gpt-6-luna" | "gpt-6-sol" => reasoning_enabled,
+    _ => false,
+  }
+}
+
 /// Apply the same provider-owned header policy as the standard provider.
 pub fn normalize_headers(headers: &mut HeaderMap, ctx: &tokn_core::provider::HeaderPatchCtx<'_>) -> Option<HeaderMap> {
   Some(crate::common::normalize_openai_platform_headers(headers, ctx))
@@ -229,6 +241,30 @@ pub fn normalize_codex_headers(
 mod tests {
   use super::*;
   use serde_json::json;
+
+  #[test]
+  fn openai_chat_tool_support_distinguishes_the_two_model_policies() {
+    for model in [
+      "gpt-6-astra",
+      "gpt-6.1-sol",
+      "gpt-6.1-terra",
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
+    ] {
+      assert!(requires_responses_for_function_tools(model, OPENAI_BASE_URL, true));
+      assert!(requires_responses_for_function_tools(model, OPENAI_BASE_URL, false));
+    }
+    for model in ["gpt-6-luna", "gpt-6-sol"] {
+      assert!(requires_responses_for_function_tools(model, OPENAI_BASE_URL, true));
+      assert!(!requires_responses_for_function_tools(model, OPENAI_BASE_URL, false));
+    }
+    assert!(!requires_responses_for_function_tools("gpt-5.4", OPENAI_BASE_URL, true));
+    assert!(!requires_responses_for_function_tools(
+      "gpt-6.2-sol",
+      "https://example.invalid/v1",
+      true
+    ));
+  }
 
   #[test]
   fn openai_chat_keeps_native_effort_from_requests_with_multiple_reasoning_dialects() {

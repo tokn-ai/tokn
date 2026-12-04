@@ -223,6 +223,17 @@ pub fn supports_model_endpoint(driver: &str, model: &str, endpoint: Endpoint, ba
   }
 }
 
+/// Whether the driver needs Responses for a request with function tools.
+pub fn requires_responses_for_function_tools(
+  driver: &str,
+  model: &str,
+  base_url: &str,
+  reasoning_enabled: bool,
+) -> bool {
+  driver == "openai"
+    && tokn_provider_openai::native::requires_responses_for_function_tools(model, base_url, reasoning_enabled)
+}
+
 /// Enforce the driver's shared header normalization after credential injection.
 /// The pipeline's request id remains authoritative when a driver rebuilds an
 /// allowlisted header map. Codex also needs its account context from credentials.
