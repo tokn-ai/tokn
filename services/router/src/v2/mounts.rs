@@ -105,7 +105,7 @@ pub(crate) fn canonical_path(path: &str) -> Cow<'_, str> {
 
 pub(crate) async fn dispatch(
   Extension(state): Extension<Arc<AppState>>,
-  Extension(access): Extension<AccessContext>,
+  Extension(mut access): Extension<AccessContext>,
   connection: InboundConnectionInfo,
   request: Request,
 ) -> Response {
@@ -145,6 +145,14 @@ pub(crate) async fn dispatch(
   let profile = entry.profile.clone();
   let result = match operation {
     ApiOperation::Generate(endpoint) => {
+      if let Some(RequestProvider(provider)) = request.extensions().get::<RequestProvider>() {
+        if !access.providers.allows(provider.as_str()) {
+          return rejection.reject(ApiError::forbidden(
+            "client credentials do not allow the requested provider",
+          ));
+        }
+        access.providers = tokn_access::ProviderAccess::Only(BTreeSet::from([provider.to_string()]));
+      }
       let (parts, body) = request.into_parts();
       let body = match axum::body::to_bytes(body, state.request_limits.max_wire_bytes()).await {
         Ok(body) => body,
