@@ -136,12 +136,11 @@ pub async fn serve(config: Option<PathBuf>, args: ServeArgs) -> Result<()> {
 
 fn frontend_command(config: Option<&Path>, args: &ServeArgs) -> Result<Command> {
   // Validate all configuration before spawning an independently owned process.
-  let _ = serve::load_runtime(config.map(Path::to_path_buf), args.clone())?;
+  let (source, _) = serve::load_runtime(config.map(Path::to_path_buf), args.clone())?;
   let mut command = Command::new(std::env::current_exe()?);
-  let loaded = tokn_config::load_config(config)?;
   command
     .arg("--config")
-    .arg(std::fs::canonicalize(loaded.path())?)
+    .arg(tokn_gateway::supervision::config_identity(source.config_path())?)
     .arg("frontend");
   if args.with_proxy {
     command.arg("--with-proxy");

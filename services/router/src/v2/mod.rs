@@ -103,6 +103,10 @@ pub struct AppState {
   request_limits: tokn_config::v2::RequestLimitsPlan,
 }
 
+/// In-process request extension that limits generation to one configured provider.
+#[derive(Clone, Debug)]
+pub struct RequestProvider(pub ProviderId);
+
 type ReloadFuture = Pin<Box<dyn Future<Output = Result<ReloadReport, ReloadError>> + Send>>;
 
 #[derive(Clone)]

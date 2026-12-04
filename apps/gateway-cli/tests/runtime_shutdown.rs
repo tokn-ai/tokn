@@ -919,6 +919,50 @@ impl Drop for IndependentFrontend {
 }
 
 #[tokio::test]
+async fn serve_starts_and_reloads_with_no_primary_config() {
+  let home = tempfile::tempdir().unwrap();
+  let path = home.path().join(".tokn/router/config.toml");
+  let auth_path = path.with_file_name("auth.yaml");
+  let mut auth = tokn_auth::AuthStore::load(Some(&auth_path), None).unwrap();
+  auth.upsert(toml::from_str("id = 'fixture'\nprovider = 'openai'\napi_key = 'not-a-real-key'").unwrap());
+  auth.save().unwrap();
+  let address = free_address();
+  let command = || {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tokn-gateway"));
+    command
+      .env("HOME", home.path())
+      .env("XDG_CONFIG_HOME", home.path())
+      .env_remove("RUST_LOG")
+      .kill_on_drop(true);
+    command
+  };
+
+  let mut gateway = command();
+  gateway
+    .args(["serve", "--port", &address.port().to_string(), "--no-proxy"])
+    .stderr(fs::File::create(home.path().join("stderr.log")).unwrap());
+  tokn_gateway::supervision::supervise(&mut gateway);
+  let mut child = gateway.spawn().unwrap();
+  ready(&mut child, address, home.path()).await;
+
+  let reload = || async {
+    let output = tokio::time::timeout(WAIT, command().arg("reload").output())
+      .await
+      .unwrap()
+      .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+  };
+  reload().await;
+  assert!(!path.exists());
+  fs::write(&path, "").unwrap();
+  reload().await;
+
+  drop(child.stdin.take());
+  assert_clean_exit(&mut child, home.path()).await;
+  wait_for_closed_listener(address).await;
+}
+
+#[tokio::test]
 async fn serve_bootstraps_proxy_frontend_and_worker_start_inherits_proxy_settings() {
   let home = tempfile::tempdir().unwrap();
   let path = home.path().join("config.toml");

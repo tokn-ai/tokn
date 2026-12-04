@@ -104,7 +104,7 @@ pub fn prepare_with_metadata(
   cleartext: CleartextHttpPolicy,
   reasoning_supported: Option<bool>,
 ) -> Result<PreparedRequest, Error> {
-  let body = transform_body(driver, endpoint, body, reasoning_supported)?;
+  let body = transform_body_for_base_url(driver, base_url, endpoint, body, reasoning_supported)?;
   let segments = operation_segments(driver, endpoint, base_url)
     .ok_or(Error::Prepare(PrepareError::UnsupportedEndpoint(endpoint)))?;
   let mut headers = headers;
@@ -129,8 +129,19 @@ pub fn transform_body(
   body: Value,
   reasoning_supported: Option<bool>,
 ) -> Result<Value, Error> {
+  transform_body_for_base_url(driver, "", endpoint, body, reasoning_supported)
+}
+
+/// Apply provider payload policy for the selected upstream destination.
+pub fn transform_body_for_base_url(
+  driver: &str,
+  base_url: &str,
+  endpoint: Endpoint,
+  body: Value,
+  reasoning_supported: Option<bool>,
+) -> Result<Value, Error> {
   Ok(match driver {
-    "openai" => tokn_provider_openai::native::transform_input(endpoint, body),
+    "openai" => tokn_provider_openai::native::transform_input_for_base_url(base_url, endpoint, body),
     "codex" => tokn_provider_openai::native::transform_codex_input(endpoint, body),
     "github-copilot" => tokn_provider_copilot::native::transform_input(endpoint, body),
     "deepseek" => tokn_provider_deepseek::native::transform_input(endpoint, body),
@@ -210,6 +221,17 @@ pub fn supports_model_endpoint(driver: &str, model: &str, endpoint: Endpoint, ba
     }
     _ => false,
   }
+}
+
+/// Whether the driver needs Responses for a request with function tools.
+pub fn requires_responses_for_function_tools(
+  driver: &str,
+  model: &str,
+  base_url: &str,
+  reasoning_enabled: bool,
+) -> bool {
+  driver == "openai"
+    && tokn_provider_openai::native::requires_responses_for_function_tools(model, base_url, reasoning_enabled)
 }
 
 /// Enforce the driver's shared header normalization after credential injection.

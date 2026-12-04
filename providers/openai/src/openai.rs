@@ -4,13 +4,14 @@ use reqwest::Method;
 use serde_json::Value;
 use std::sync::Arc;
 use tokn_core::account::AccountConfig;
+use tokn_core::pipeline::InputTransformer;
 use tokn_core::provider::ProviderTarget;
 use tokn_core::upstream_url::CleartextHttpPolicy;
 use tokn_headers::HeaderMap;
 use tracing::{debug, instrument, warn};
 
 use crate::{
-  error, AuthKind, HeaderPatchCtx, Provider, ProviderInfo, ProviderRequestKind, RequestCtx, Result, TemplateVars,
+  error, AuthKind, Endpoint, HeaderPatchCtx, Provider, ProviderInfo, ProviderRequestKind, RequestCtx, Result, TemplateVars,
   ID_OPENAI,
 };
 
@@ -116,6 +117,16 @@ pub fn build(account: Arc<AccountConfig>, target: ProviderTarget) -> Result<Arc<
   Ok(Arc::new(OpenAiProvider::from_account_at(account, target)?))
 }
 
+impl InputTransformer for OpenAiProvider {
+  fn transform_input(&self, endpoint: Endpoint, body: Value) -> Result<Value> {
+    Ok(crate::native::transform_input_for_base_url(
+      self.target.base_url().as_str(),
+      endpoint,
+      body,
+    ))
+  }
+}
+
 #[async_trait]
 impl Provider for OpenAiProvider {
   fn id(&self) -> &str {
@@ -124,6 +135,10 @@ impl Provider for OpenAiProvider {
 
   fn info(&self) -> &ProviderInfo {
     &self.info
+  }
+
+  fn input_transformer(&self) -> Option<&dyn InputTransformer> {
+    Some(self)
   }
 
   fn inject_credentials(&self, headers: &mut HeaderMap, _ctx: &HeaderPatchCtx<'_>) -> Result<()> {
@@ -175,7 +190,6 @@ impl Provider for OpenAiProvider {
 mod tests {
   use super::*;
   use crate::util::secret::Secret;
-  use crate::Endpoint;
   use tokn_core::account::AccountTier;
   use tokn_mock_server::{HeaderExpectation, MockAuthConfig, MockLlmConfig, MockLlmServer, MockRoute};
 

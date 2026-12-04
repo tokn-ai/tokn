@@ -37,6 +37,7 @@ pub fn convert_request(from: Endpoint, to: Endpoint, body: &Value) -> Result<Val
   };
   match to {
     Endpoint::ChatCompletions => value::chat::request_to_value(&req),
+    Endpoint::Responses if from == Endpoint::ChatCompletions => value::responses::request_from_chat(req),
     Endpoint::Responses => value::responses::request_to_value(&req),
     Endpoint::Messages => value::messages::request_to_value(&req),
   }

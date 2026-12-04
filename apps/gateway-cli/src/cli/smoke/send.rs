@@ -17,7 +17,8 @@ use tokn_core::request_event::{
   BuiltHeadersSummary, ConvertedRequestSummary, ExtractedSummary, RequestEvent, RequestEventPayload, ResolvedSummary,
   StageEvent,
 };
-use tokn_policy::ClientAuthPlan;
+use tokn_policy::{ClientAuthPlan, GatewayPlan, ModelSelector, ProviderId, QualificationNamespace, RoutePlan};
+use tokn_router::v2::RequestProvider;
 use tower::ServiceExt;
 
 #[derive(Copy, Clone, Debug, clap::ValueEnum)]
@@ -50,6 +51,10 @@ pub struct SendArgs {
   /// Model to use for the smoke request.
   #[arg(long)]
   pub model: Option<String>,
+
+  /// Configured provider to use. By default the provider is selected from the model and profile.
+  #[arg(long)]
+  pub provider: Option<String>,
 
   /// API endpoint to test.
   #[arg(long, value_enum, default_value_t = EndpointArg::ChatCompletions)]
@@ -89,7 +94,32 @@ pub async fn run(cfg_path: Option<PathBuf>, args: SendArgs) -> Result<()> {
   let compiled = runtime.compiled;
   let (plan, service) = compiled.into_parts();
   let endpoint: Endpoint = args.endpoint.into();
-  let path = request_path(&plan, args.profile.as_deref(), endpoint)?;
+  let (path, route) = request_route(&plan, args.profile.as_deref(), endpoint)?;
+  let mut body = match args.body_file.as_deref() {
+    Some(path) => load_body_file(path)?,
+    None => {
+      let model = args.model.as_deref().ok_or_else(|| anyhow!("missing --model"))?;
+      let message = args
+        .message
+        .as_deref()
+        .ok_or_else(|| anyhow!("missing message: pass a positional message or --body-file"))?;
+      build_request_body(endpoint, model, message, args.stream)
+    }
+  };
+  if let Some(object) = body.as_object_mut() {
+    if let Some(model) = args.model.as_ref() {
+      object.insert("model".into(), Value::String(model.clone()));
+    }
+    if args.stream {
+      object.insert("stream".into(), Value::Bool(true));
+    }
+  }
+  let Some(Value::String(body_model)) = body.get_mut("model") else {
+    anyhow::bail!("request body does not contain a string `model`; pass --model");
+  };
+  let (provider, model) = request_model(&plan, route, args.provider.as_deref(), body_model)?;
+  body_model.clone_from(&model);
+
   let access = Arc::new(tokn_access::AccessStore::disabled());
 
   if args.no_redact {
@@ -116,36 +146,15 @@ pub async fn run(cfg_path: Option<PathBuf>, args: SendArgs) -> Result<()> {
   let state = select_listener(states, args.listener.as_deref())?;
   let listener_id = state.listener_id().to_string();
 
-  let mut body = match args.body_file.as_deref() {
-    Some(path) => load_body_file(path)?,
-    None => {
-      let model = args.model.as_deref().ok_or_else(|| anyhow!("missing --model"))?;
-      let message = args
-        .message
-        .as_deref()
-        .ok_or_else(|| anyhow!("missing message: pass a positional message or --body-file"))?;
-      build_request_body(endpoint, model, message, args.stream)
-    }
-  };
-  if let Some(object) = body.as_object_mut() {
-    if let Some(model) = args.model.as_ref() {
-      object.insert("model".into(), Value::String(model.clone()));
-    }
-    if args.stream {
-      object.insert("stream".into(), Value::Bool(true));
-    }
-  }
-  let model = body
-    .get("model")
-    .and_then(Value::as_str)
-    .ok_or_else(|| anyhow!("request body does not contain a string `model`; pass --model"))?
-    .to_string();
   let request_id = new_request_id();
   let mut request = http::Request::post(path)
     .header(http::header::CONTENT_TYPE, "application/json")
     .header("x-request-id", &request_id)
     .body(Body::from(serde_json::to_vec(&body)?))?;
   apply_headers(request.headers_mut(), &args.headers)?;
+  if let Some(provider) = provider {
+    request.extensions_mut().insert(RequestProvider(provider));
+  }
 
   // Exercise the real listener authentication middleware without requiring
   // users to expose or supply one of their persistent downstream keys.
@@ -211,20 +220,65 @@ pub async fn run(cfg_path: Option<PathBuf>, args: SendArgs) -> Result<()> {
   Ok(())
 }
 
-fn request_path(plan: &tokn_policy::GatewayPlan, requested: Option<&str>, endpoint: Endpoint) -> Result<String> {
+fn request_route<'a>(
+  plan: &'a GatewayPlan,
+  requested: Option<&str>,
+  endpoint: Endpoint,
+) -> Result<(String, &'a RoutePlan)> {
   let id = requested.unwrap_or("default");
-  let profile = plan.profiles().get(id);
-  match profile.and_then(|profile| profile.api_binding()) {
-    Some(binding) => Ok(format!(
-      "{}{}",
-      binding.path(),
-      endpoint_path(endpoint)
-        .strip_prefix("/v1")
-        .expect("built-in API prefix")
-    )),
-    None if profile.is_none() => anyhow::bail!("unknown profile '{id}'"),
-    None => anyhow::bail!("profile '{id}' is proxy-only and has no API mount"),
+  let profile = plan
+    .profiles()
+    .get(id)
+    .ok_or_else(|| anyhow!("unknown profile '{id}'"))?;
+  let binding = profile
+    .api_binding()
+    .ok_or_else(|| anyhow!("profile '{id}' is proxy-only and has no API mount"))?;
+  let route = &plan.routes()[profile.route()];
+  let suffix = endpoint_path(endpoint)
+    .strip_prefix("/v1")
+    .expect("built-in API prefix");
+  Ok((format!("{}{suffix}", binding.path()), route))
+}
+
+fn request_model(
+  plan: &GatewayPlan,
+  route: &RoutePlan,
+  requested_provider: Option<&str>,
+  model: &str,
+) -> Result<(Option<ProviderId>, String)> {
+  let selector = match route {
+    RoutePlan::Managed(route) => Some(route.target().model()),
+    RoutePlan::Relay(_) => None,
+  };
+  if let Some(requested) = requested_provider {
+    let (id, provider) = plan
+      .providers()
+      .get_key_value(requested)
+      .ok_or_else(|| anyhow!("unknown configured provider '{requested}'"))?;
+    if let Some(ModelSelector::Qualified { namespace }) = selector {
+      let qualifier = match namespace {
+        QualificationNamespace::Driver => provider.driver().as_str(),
+        QualificationNamespace::Provider => id.as_str(),
+      };
+      if model.split_once('/').is_none_or(|(prefix, _)| prefix != qualifier) {
+        return Ok((Some(id.clone()), format!("{qualifier}/{model}")));
+      }
+    }
+    return Ok((Some(id.clone()), model.into()));
   }
+
+  if let (Some(ModelSelector::Capability | ModelSelector::Family(_)), Some((qualifier, model_id))) =
+    (selector, model.split_once('/'))
+  {
+    if let Some((id, _)) = plan.providers().get_key_value(qualifier) {
+      anyhow::ensure!(
+        !model_id.is_empty() && model_id.trim() == model_id,
+        "invalid model name after '{qualifier}/'"
+      );
+      return Ok((Some(id.clone()), model_id.into()));
+    }
+  }
+  Ok((None, model.into()))
 }
 
 fn select_listener(
@@ -791,25 +845,27 @@ binding = { path = "/custom/work" }
 "#;
     let plan = tokn_config::v2::parse(config, std::path::Path::new("smoke.toml")).unwrap();
     assert_eq!(
-      request_path(&plan, None, Endpoint::Responses).unwrap(),
+      request_route(&plan, None, Endpoint::Responses).unwrap().0,
       "/custom/default/responses"
     );
     assert_eq!(
-      request_path(&plan, Some("work"), Endpoint::Messages).unwrap(),
+      request_route(&plan, Some("work"), Endpoint::Messages).unwrap().0,
       "/custom/work/messages"
     );
-    assert!(request_path(&plan, Some("missing"), Endpoint::Responses).is_err());
+    assert!(request_route(&plan, Some("missing"), Endpoint::Responses).is_err());
     let explicit = tokn_config::v2::parse(
       include_str!("../config_cmd/fixtures/explicit_v2.toml"),
       std::path::Path::new("smoke.toml"),
     )
     .unwrap();
     assert_eq!(
-      request_path(&explicit, None, Endpoint::Responses).unwrap(),
+      request_route(&explicit, None, Endpoint::Responses).unwrap().0,
       "/v1/responses"
     );
     assert_eq!(
-      request_path(&explicit, Some("default"), Endpoint::Responses).unwrap(),
+      request_route(&explicit, Some("default"), Endpoint::Responses)
+        .unwrap()
+        .0,
       "/v1/responses"
     );
     let proxy_only = tokn_config::v2::parse(
@@ -829,11 +885,11 @@ credentials = { kind = "client" }
       std::path::Path::new("smoke.toml"),
     )
     .unwrap();
-    assert!(request_path(&proxy_only, None, Endpoint::Responses)
+    assert!(request_route(&proxy_only, None, Endpoint::Responses)
       .unwrap_err()
       .to_string()
       .contains("unknown profile"));
-    assert!(request_path(&proxy_only, Some("work"), Endpoint::Responses)
+    assert!(request_route(&proxy_only, Some("work"), Endpoint::Responses)
       .unwrap_err()
       .to_string()
       .contains("proxy-only"));

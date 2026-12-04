@@ -70,6 +70,25 @@ pub fn request_from_value(v: &Value) -> Result<IrRequest> {
   })
 }
 
+pub(crate) fn request_from_chat(mut req: IrRequest) -> Result<Value> {
+  if let Some(Value::Object(options)) = req.extras.get_mut("stream_options") {
+    options.remove("include_usage");
+    if options.is_empty() {
+      req.extras.remove("stream_options");
+    }
+  }
+  if req.extras.get("reasoning_effort").is_some_and(Value::is_string) {
+    req.extras.remove("enable_thinking");
+  }
+  for tool in &mut req.tools {
+    if let Some(function) = tool.get_mut("function").and_then(Value::as_object_mut) {
+      // Preserve the Chat Completions default when Responses applies schema normalization.
+      function.entry("strict").or_insert(Value::Bool(false));
+    }
+  }
+  request_to_value(&req)
+}
+
 pub fn request_to_value(req: &IrRequest) -> Result<Value> {
   let mut out = Map::new();
   out.insert("model".into(), Value::String(req.model.clone()));

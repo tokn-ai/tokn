@@ -20,7 +20,7 @@ use tokn_accounts::{
   selection::{select_route, CandidateBinding, RouteSelection, SelectionRequest},
 };
 use tokn_core::content::{MediaKind, ProviderAssetReference};
-use tokn_core::generation::{GenerationOptions, ReasoningEffort};
+use tokn_core::generation::{GenerationOptions, ReasoningEffort, ReasoningMode};
 use tokn_core::request_event::RecordEvent;
 use tokn_core::{
   account::AccountConfig,
@@ -32,7 +32,8 @@ use tokn_core::{
   Endpoint,
 };
 use tokn_policy::{
-  AccountPoolId, DriverId, ExecutionRules, ProviderId, RelayCredentials, RelayDestination, RoutePlan, WireIdentity,
+  AccountPoolId, DriverId, ExecutionRules, OperationPolicy, ProviderId, RelayCredentials, RelayDestination, RoutePlan,
+  WireIdentity,
 };
 use tokn_service::transport::{Request, ResponseHead, Transport};
 
@@ -230,15 +231,16 @@ impl CandidateBinding for Binding {
   }
 }
 
-struct ContinuationBinding<'a> {
+struct RequestBinding<'a> {
   binding: &'a Binding,
   required: Option<&'a ProviderOrigin>,
   compatible: bool,
   media: &'a media::Requirements,
   input: &'a RequestInput,
+  chat_function_tools_reasoning: Option<bool>,
 }
 
-impl CandidateBinding for ContinuationBinding<'_> {
+impl CandidateBinding for RequestBinding<'_> {
   fn provider_id(&self) -> &ProviderId {
     self.binding.provider_id()
   }
@@ -256,8 +258,20 @@ impl CandidateBinding for ContinuationBinding<'_> {
   }
 }
 
-impl ContinuationBinding<'_> {
+impl RequestBinding<'_> {
   fn matches(&self, model: &str, endpoint: Endpoint) -> bool {
+    if endpoint == Endpoint::ChatCompletions
+      && self.chat_function_tools_reasoning.is_some_and(|reasoning_enabled| {
+        native::requires_responses_for_function_tools(
+          self.binding.driver.as_str(),
+          model,
+          &self.binding.base_url,
+          reasoning_enabled,
+        )
+      })
+    {
+      return false;
+    }
     self.compatible
       && self
         .required
@@ -277,6 +291,36 @@ impl ContinuationBinding<'_> {
             .unwrap_or(&self.input.body),
         )
         .is_ok())
+  }
+}
+
+/// Return the effective reasoning toggle for a Chat Completions function-tool request.
+fn chat_function_tools_reasoning(input: &RequestInput) -> Option<bool> {
+  if input.endpoint != Endpoint::ChatCompletions
+    || !input
+      .body
+      .get("tools")
+      .and_then(Value::as_array)
+      .is_some_and(|tools| tools.iter().any(|tool| tool["type"] == "function"))
+  {
+    return None;
+  }
+  if let Some(reasoning) = input
+    .generation_options
+    .as_ref()
+    .and_then(|options| options.reasoning.as_ref())
+  {
+    if reasoning.mode == Some(ReasoningMode::Disabled) {
+      return Some(false);
+    }
+    if let Some(effort) = &reasoning.effort {
+      return Some(effort.as_str() != "none");
+    }
+  }
+  match input.body.get("reasoning_effort") {
+    None | Some(Value::Null) => Some(true),
+    Some(Value::String(effort)) => Some(effort != "none"),
+    Some(_) => None,
   }
 }
 
@@ -670,7 +714,17 @@ impl<T: Transport, C: Clock, E: Events> Session<T, C, E> {
           .any(|metadata| metadata.input_modalities.is_some() || metadata.output_modalities.is_some())
       })
     });
-    if required.is_none() && media.is_text_only() && self.input.media_assets.is_empty() && !known_modalities {
+    let tools_reasoning = if route.operation_policy() == OperationPolicy::TranslateCompatible {
+      chat_function_tools_reasoning(&self.input)
+    } else {
+      None
+    };
+    if required.is_none()
+      && media.is_text_only()
+      && self.input.media_assets.is_empty()
+      && !known_modalities
+      && tools_reasoning.is_none()
+    {
       return select_route(
         route,
         request,
@@ -693,12 +747,13 @@ impl<T: Transport, C: Clock, E: Events> Session<T, C, E> {
             .all(|asset| media::matches_asset(binding, asset));
         (
           index,
-          ContinuationBinding {
+          RequestBinding {
             binding,
             required,
             compatible,
             media: &media,
             input: &self.input,
+            chat_function_tools_reasoning: tools_reasoning,
           },
         )
       })
@@ -734,8 +789,9 @@ impl<T: Transport, C: Clock, E: Events> Session<T, C, E> {
       self.input.generation_options.as_ref(),
     )
     .map_err(|error| Error::new("convert_request", &error).with_kind(ErrorKind::Preparation(error)))?;
-    let mut body = native::transform_body(
+    let mut body = native::transform_body_for_base_url(
       binding.driver.as_str(),
+      &binding.base_url,
       resolved.endpoint,
       body,
       metadata.reasoning_supported,

@@ -527,6 +527,10 @@ a catalogue-only lookup and does not load the gateway config.
 `smoke send --profile NAME` selects a profile-owned API mount, including its
 custom path; when omitted, the default profile's mount is used. A missing
 default or proxy-only profile is reported as an error.
+Use `smoke send --provider NAME --model MODEL` to select a configured provider
+within the profile's routing policy. With `--provider` omitted, `NAME/MODEL`
+selects a named provider on capability and family routes, and bare model IDs
+use the profile's normal routing. This also applies to the model in `--body-file`.
 
 `serve` always runs the v2 request runtime. A native `schema_version = 2`
 config is compiled directly. An unversioned legacy config is merged with its
