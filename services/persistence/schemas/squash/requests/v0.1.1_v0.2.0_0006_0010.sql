@@ -1,5 +1,5 @@
 -- Squashed requests migrations from snapshot v0.1.1 to snapshot v0.2.0.
--- Covers schema versions 0006 through 0009.
+-- Covers schema versions 0006 through 0010.
 
 ALTER TABLE requests RENAME TO requests_legacy;
 
@@ -239,7 +239,7 @@ CREATE TABLE body_objects (
   payload BLOB NOT NULL CHECK (typeof(payload) = 'blob'),
   CHECK (
     (base IS NULL AND depth = 0 AND length(payload) = size) OR
-    (typeof(base) = 'blob' AND length(base) = 32 AND base <> hash AND depth BETWEEN 1 AND 4)
+    (typeof(base) = 'blob' AND length(base) = 32 AND base <> hash AND depth BETWEEN 1 AND 128)
   )
 ) WITHOUT ROWID;
 CREATE INDEX idx_body_objects_base ON body_objects(base) WHERE base IS NOT NULL;

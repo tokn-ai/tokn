@@ -186,6 +186,8 @@ fn service_defaults_match_v2_operational_defaults() {
   assert!(persistence.record_request_bodies());
   assert_eq!(persistence.body_max_bytes(), DEFAULT_BODY_MAX_BYTES as usize);
   assert_eq!(persistence.body_max_bytes(), 10 * 1024 * 1024);
+  assert_eq!(persistence.body_delta_depth(), 16);
+  assert_eq!(persistence.body_delta_window(), 4);
   assert_eq!(
     persistence.write_queue_capacity(),
     DEFAULT_WRITE_QUEUE_CAPACITY as usize
@@ -259,6 +261,8 @@ requests_dir = "state/custom-requests"
 record_sessions = false
 record_request_bodies = false
 body_max_bytes = 12345
+body_delta_depth = 0
+body_delta_window = 32
 write_queue_capacity = 17
 archive_extension = "db.zstd"
 archive_after_days = 5
@@ -279,6 +283,8 @@ prune_after_days = 12
   assert!(!persistence.record_sessions());
   assert!(!persistence.record_request_bodies());
   assert_eq!(persistence.body_max_bytes(), 12_345);
+  assert_eq!(persistence.body_delta_depth(), 0);
+  assert_eq!(persistence.body_delta_window(), 32);
   assert_eq!(persistence.write_queue_capacity(), 256);
   assert_eq!(persistence.archive_extension(), Some("db.zstd"));
   assert_eq!(persistence.archive_after_days(), 5);
@@ -290,8 +296,11 @@ prune_after_days = 12
 }
 
 #[test]
-fn service_rejects_invalid_persistence_ages() {
+fn service_rejects_invalid_persistence_settings() {
   for (settings, location) in [
+    ("body_delta_depth = 129", "service.persistence.body_delta_depth"),
+    ("body_delta_window = 0", "service.persistence.body_delta_window"),
+    ("body_delta_window = 33", "service.persistence.body_delta_window"),
     (
       "archive_after_days = 0\nprune_after_days = 10",
       "service.persistence.archive_after_days",

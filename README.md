@@ -221,6 +221,8 @@ enabled = true
 record_sessions = true
 record_request_bodies = true
 body_max_bytes = 10485760
+body_delta_depth = 16
+body_delta_window = 4
 
 [proxy]
 # url = "http://user:pass@proxy.example.com:8080"
@@ -296,23 +298,32 @@ New daily databases store each distinct body once, keyed by SHA-256. A capture
 keeps its recorded HTTP headers and points to the body. For gzip and Zstandard,
 a successful decode stores the decoded bytes and sets a flag on that capture.
 If decoding fails, the capture keeps the original bytes. Similar bodies can
-share data through delta chains up to four levels deep. After an upgrade, the
-gateway finishes an active schema-v8 day inline and starts using this layout
-with the next new day.
+share data through delta chains. The writer defaults to a maximum chain depth
+of 16 and searches the four preceding requests in the same session. It keeps
+recent reconstructed bodies in a cache capped at 128 MiB. An active schema-v8
+day continues writing inline bodies, and an active schema-v9 day continues
+searching one previous request with a maximum depth of 4. The new settings take
+full effect with the next new day.
 
-Configure the capture threshold in bytes using the matching config format.
-Omitting the setting defaults to 10 MiB (`10485760` bytes).
+Configure body capture and delta search using the matching config format.
+`body_max_bytes` defaults to 10 MiB (`10485760` bytes).
+`body_delta_depth` accepts values from 0 to 128. Setting it to 0 keeps exact
+deduplication and disables deltas. `body_delta_window` accepts values from 1 to 32.
 
 ```toml
 # Legacy configuration
 [db]
 body_max_bytes = 10485760
+body_delta_depth = 16
+body_delta_window = 4
 ```
 
 ```toml
 # Native v2 configuration
 [service.persistence]
 body_max_bytes = 10485760
+body_delta_depth = 16
+body_delta_window = 4
 ```
 
 Native v2 configs can separately opt into request size limits with

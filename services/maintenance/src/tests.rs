@@ -228,7 +228,7 @@ fn prunes_a_verified_alternate_archive_without_a_live_database() {
 }
 
 #[test]
-fn migrate_and_prune_keep_a_v8_snapshot_when_the_pack_has_v9_history() {
+fn migrate_and_prune_keep_a_v8_snapshot_when_the_pack_has_live_body_history() {
   let dir = tempfile::tempdir().unwrap();
   let db = write_packable_db(dir.path());
   let today = date!(2026 - 05 - 11);
@@ -241,10 +241,12 @@ fn migrate_and_prune_keep_a_v8_snapshot_when_the_pack_has_v9_history() {
   );
   let keeper = IndexedArchiveFormat::Zstd.path(&db);
   // Leave the request rows and headers byte-for-byte alike. Only the
-  // storage layout and the associated migration-history row differ.
+  // storage layout and the associated migration-history rows differ.
   rusqlite::Connection::open(&db)
     .unwrap()
-    .execute_batch("DROP TABLE request_bodies; DROP TABLE body_objects; DELETE FROM schema_migrations WHERE version=9;")
+    .execute_batch(
+      "DROP TABLE request_bodies; DROP TABLE body_objects; DELETE FROM schema_migrations WHERE version>=9;",
+    )
     .unwrap();
   let snapshot = archive_path(&db, ArchiveFormat::Zstd);
   encode_snapshot(

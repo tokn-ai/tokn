@@ -60,6 +60,8 @@ fn default_migration_is_compact_and_owns_its_pool_without_api_bindings() {
   assert!(!expanded.contains("max_wire_bytes"));
   assert!(!expanded.contains("max_decoded_bytes"));
   assert!(expanded.contains("body_max_bytes = 10485760"));
+  assert!(expanded.contains("body_delta_depth = 16"));
+  assert!(expanded.contains("body_delta_window = 4"));
 }
 
 #[test]
@@ -183,6 +185,8 @@ requests_dir = "state/requests"
 record_sessions = false
 record_request_bodies = false
 body_max_bytes = 12345
+body_delta_depth = 0
+body_delta_window = 2
 write_queue_capacity = 512
 archive_extension = "db.zstd"
 archive_after_days = 2
@@ -199,6 +203,8 @@ prune_after_days = 3
     "record_sessions = false",
     "record_request_bodies = false",
     "body_max_bytes = 12345",
+    "body_delta_depth = 0",
+    "body_delta_window = 2",
     "write_queue_capacity = 512",
     "max_wire_bytes = 12345",
     "upstream_refresh_seconds = 600",

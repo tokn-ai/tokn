@@ -1,5 +1,5 @@
 {
-  "expected_version": 9,
+  "expected_version": 10,
   "input": [
     {
       "table": "requests",

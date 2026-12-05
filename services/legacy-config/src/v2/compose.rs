@@ -260,6 +260,8 @@ fn project_resources(
         record_sessions: legacy.db.record_sessions,
         record_request_bodies: legacy.db.record_request_bodies,
         body_max_bytes: u64::try_from(legacy.db.body_max_bytes).expect("usize fits u64 on supported targets"),
+        body_delta_depth: legacy.db.body_delta_depth,
+        body_delta_window: legacy.db.body_delta_window,
         write_queue_capacity: u64::try_from(legacy.db.write_queue_capacity)
           .expect("usize fits u64 on supported targets"),
         archive_extension: legacy.db.archive_extension.clone(),
@@ -1246,6 +1248,8 @@ mod tests {
     legacy.db.record_sessions = false;
     legacy.db.record_request_bodies = false;
     legacy.db.body_max_bytes = 1234;
+    legacy.db.body_delta_depth = 32;
+    legacy.db.body_delta_window = 2;
     legacy.db.write_queue_capacity = 56;
     legacy.db.archive_extension = Some("xz".into());
     legacy.proxy.url = Some("http://proxy.example:8080".into());
@@ -1272,6 +1276,8 @@ mod tests {
     assert!(!raw.service.outbound.use_system_proxy);
     assert!(!raw.service.persistence.enabled);
     assert_eq!(raw.service.persistence.body_max_bytes, 1234);
+    assert_eq!(raw.service.persistence.body_delta_depth, 32);
+    assert_eq!(raw.service.persistence.body_delta_window, 2);
     assert_eq!(raw.service.persistence.write_queue_capacity, 56);
     assert_eq!(raw.service.persistence.archive_extension.as_deref(), Some("xz"));
     assert!(projection
@@ -1281,6 +1287,8 @@ mod tests {
     let (raw, compiled, accounts, warnings) = projection.into_parts();
     assert_eq!(raw.schema_version, SCHEMA_VERSION);
     assert_eq!(compiled.service().persistence().body_max_bytes(), 1234);
+    assert_eq!(compiled.service().persistence().body_delta_depth(), 32);
+    assert_eq!(compiled.service().persistence().body_delta_window(), 2);
     assert_eq!(compiled.service().logging(), &legacy.logging);
     assert_eq!(accounts.len(), 1);
     assert!(!warnings.is_empty());

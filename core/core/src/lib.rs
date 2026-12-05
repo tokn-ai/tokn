@@ -25,6 +25,7 @@ pub mod provider;
 #[path = "provider/portable.rs"]
 pub mod provider;
 mod provider_values;
+pub mod request_body_storage;
 pub mod request_classification;
 pub mod request_event;
 pub mod settings;

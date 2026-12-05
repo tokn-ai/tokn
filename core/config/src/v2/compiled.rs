@@ -179,6 +179,8 @@ pub struct PersistencePlan {
   record_sessions: bool,
   record_request_bodies: bool,
   body_max_bytes: usize,
+  body_delta_depth: u8,
+  body_delta_window: u8,
   write_queue_capacity: usize,
   archive_extension: Option<String>,
   archive_after_days: i64,
@@ -195,6 +197,8 @@ impl Default for PersistencePlan {
       true,
       true,
       super::DEFAULT_BODY_MAX_BYTES as usize,
+      crate::default_body_delta_depth(),
+      crate::default_body_delta_window(),
       super::DEFAULT_WRITE_QUEUE_CAPACITY as usize,
       None,
       super::DEFAULT_ARCHIVE_AFTER_DAYS as i64,
@@ -213,6 +217,8 @@ impl PersistencePlan {
     record_sessions: bool,
     record_request_bodies: bool,
     body_max_bytes: usize,
+    body_delta_depth: u8,
+    body_delta_window: u8,
     write_queue_capacity: usize,
     archive_extension: Option<String>,
     archive_after_days: i64,
@@ -226,6 +232,8 @@ impl PersistencePlan {
       record_sessions,
       record_request_bodies,
       body_max_bytes,
+      body_delta_depth,
+      body_delta_window,
       write_queue_capacity,
       archive_extension,
       archive_after_days,
@@ -247,6 +255,14 @@ impl PersistencePlan {
 
   pub const fn body_max_bytes(&self) -> usize {
     self.body_max_bytes
+  }
+
+  pub const fn body_delta_depth(&self) -> u8 {
+    self.body_delta_depth
+  }
+
+  pub const fn body_delta_window(&self) -> u8 {
+    self.body_delta_window
   }
 
   pub const fn write_queue_capacity(&self) -> usize {

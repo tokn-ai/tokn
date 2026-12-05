@@ -667,6 +667,12 @@ pub struct DbConfig {
   /// Maximum stored body size in bytes (default: 10 MiB). Larger bodies are omitted entirely.
   #[serde(default = "default_body_max_bytes")]
   pub body_max_bytes: usize,
+  /// Maximum live body delta chain depth. Zero keeps exact deduplication and disables deltas.
+  #[serde(default = "crate::default_body_delta_depth")]
+  pub body_delta_depth: u8,
+  /// Number of previous requests in the same session to consider as delta bases.
+  #[serde(default = "crate::default_body_delta_window")]
+  pub body_delta_window: u8,
   #[serde(default = "default_write_queue_capacity")]
   pub write_queue_capacity: usize,
   #[serde(default)]
@@ -683,6 +689,8 @@ impl Default for DbConfig {
       record_sessions: true,
       record_request_bodies: true,
       body_max_bytes: default_body_max_bytes(),
+      body_delta_depth: crate::default_body_delta_depth(),
+      body_delta_window: crate::default_body_delta_window(),
       write_queue_capacity: default_write_queue_capacity(),
       archive_extension: None,
     }
@@ -690,6 +698,15 @@ impl Default for DbConfig {
 }
 
 impl DbConfig {
+  fn validate(&self) -> Result<()> {
+    if let Some((field, message)) = crate::body_delta_settings_error(self.body_delta_depth, self.body_delta_window) {
+      return Err(Error::Other {
+        message: format!("[db].{field} {message}"),
+      });
+    }
+    Ok(())
+  }
+
   pub fn resolve_paths(&self) -> Result<tokn_core::db::DbPaths> {
     Ok(tokn_core::db::DbPaths {
       usage_db: self
@@ -943,6 +960,7 @@ impl Config {
     self.server.cors.validate()?;
     self.proxy.validate()?;
     self.proxy_mode.validate()?;
+    self.db.validate()?;
     self.validate_execution_defaults()?;
     for (name, agent) in &self.agents {
       validate_profile_name(name)?;
@@ -1003,6 +1021,7 @@ impl Config {
   /// additionally validate whether these policies can be represented.
   pub fn validate_execution_input(&self) -> Result<()> {
     self.proxy.validate()?;
+    self.db.validate()?;
     self.validate_execution_defaults()?;
     for (name, profile) in &self.profiles {
       validate_execution_profile(name, profile)?;
@@ -1172,6 +1191,10 @@ fn validate_edited_config(path: &Path, schema: ConfigSchema, serialised: &str) -
       })?;
       cfg.proxy_mode.validate().map_err(|source| Error::EditValidateSection {
         section: "[proxy_mode]",
+        source: Box::new(source),
+      })?;
+      cfg.db.validate().map_err(|source| Error::EditValidateSection {
+        section: "[db]",
         source: Box::new(source),
       })?;
       validate_model_families(&cfg.model_families).map_err(|source| Error::EditValidateSection {

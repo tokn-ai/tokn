@@ -84,7 +84,7 @@ fn use_inline_schema(conn: &Connection) {
     .execute_batch(
       "DROP TABLE request_bodies;
      DROP TABLE body_objects;
-     DELETE FROM schema_migrations WHERE version=9;",
+     DELETE FROM schema_migrations WHERE version>=9;",
     )
     .unwrap();
 }

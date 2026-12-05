@@ -97,6 +97,9 @@ fn compile_limit(location: &'static str, value: Option<u64>) -> Result<usize, Co
 
 fn compile_persistence(raw: &RawPersistence) -> Result<PersistencePlan, CompileError> {
   let body_max_bytes = compile_usize("service.persistence.body_max_bytes", raw.body_max_bytes)?;
+  if let Some((field, message)) = crate::body_delta_settings_error(raw.body_delta_depth, raw.body_delta_window) {
+    return Err(invalid_value(format!("service.persistence.{field}"), message));
+  }
   let write_queue_capacity =
     compile_usize("service.persistence.write_queue_capacity", raw.write_queue_capacity)?.max(256);
   let archive_after_days = compile_days("service.persistence.archive_after_days", raw.archive_after_days)?;
@@ -115,6 +118,8 @@ fn compile_persistence(raw: &RawPersistence) -> Result<PersistencePlan, CompileE
     raw.record_sessions,
     raw.record_request_bodies,
     body_max_bytes,
+    raw.body_delta_depth,
+    raw.body_delta_window,
     write_queue_capacity,
     raw.archive_extension.clone(),
     archive_after_days,
