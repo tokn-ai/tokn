@@ -120,6 +120,12 @@ pub struct RawPersistence {
   /// Maximum stored body size in bytes (default: 10 MiB). Larger bodies are omitted entirely.
   #[serde(default = "default_body_max_bytes")]
   pub body_max_bytes: u64,
+  /// Maximum live body delta chain depth. Zero keeps exact deduplication and disables deltas.
+  #[serde(default = "crate::default_body_delta_depth")]
+  pub body_delta_depth: u8,
+  /// Number of previous requests in the same session to consider as delta bases.
+  #[serde(default = "crate::default_body_delta_window")]
+  pub body_delta_window: u8,
   #[serde(default = "default_write_queue_capacity")]
   pub write_queue_capacity: u64,
   #[serde(default)]
@@ -140,6 +146,8 @@ impl Default for RawPersistence {
       record_sessions: true,
       record_request_bodies: true,
       body_max_bytes: default_body_max_bytes(),
+      body_delta_depth: crate::default_body_delta_depth(),
+      body_delta_window: crate::default_body_delta_window(),
       write_queue_capacity: default_write_queue_capacity(),
       archive_extension: None,
       archive_after_days: default_archive_after_days(),

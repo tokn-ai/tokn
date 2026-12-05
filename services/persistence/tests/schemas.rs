@@ -7,7 +7,7 @@ const REQUESTS_V0_0_0: &str = include_str!("../schemas/snapshot/requests/v0.0.0.
 const REQUESTS_V0_1_1: &str = include_str!("../schemas/snapshot/requests/v0.1.1.sql");
 const REQUESTS_V0_2_0: &str = include_str!("../schemas/snapshot/requests/v0.2.0.sql");
 const REQUESTS_SQUASH_V0_1_1: &str = include_str!("../schemas/squash/requests/v0.0.0_v0.1.1_0001_0006.sql");
-const REQUESTS_SQUASH_V0_2_0: &str = include_str!("../schemas/squash/requests/v0.1.1_v0.2.0_0006_0009.sql");
+const REQUESTS_SQUASH_V0_2_0: &str = include_str!("../schemas/squash/requests/v0.1.1_v0.2.0_0006_0010.sql");
 const REQUESTS_MIGRATIONS: &[Migration] = &[
   Migration {
     version: 1,
@@ -53,6 +53,11 @@ const REQUESTS_MIGRATIONS: &[Migration] = &[
     version: 9,
     name: "body_objects",
     sql: include_str!("../schemas/migrations/requests/0009_body_objects.sql"),
+  },
+  Migration {
+    version: 10,
+    name: "body_delta_depth",
+    sql: include_str!("../schemas/migrations/requests/0010_body_delta_depth.sql"),
   },
 ];
 
@@ -163,7 +168,7 @@ const REQUESTS_V0_2_0_CASE: DbCase = DbCase {
   v0_0_0: REQUESTS_V0_0_0,
   target_snapshot: REQUESTS_V0_2_0,
   target_squash: REQUESTS_SQUASH_V0_2_0,
-  target_version: 9,
+  target_version: 10,
   squash_start_version: 6,
   migrations: REQUESTS_MIGRATIONS,
   meta_json: include_str!("fixtures/requests_meta_v0.2.0.json"),

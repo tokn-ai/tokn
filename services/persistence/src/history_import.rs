@@ -287,7 +287,7 @@ fn load_capture(
     )));
   }
   let version = version(&conn, "main")?;
-  if version != i64::from(expected_version) && !(is_day && version == 8) {
+  if version != i64::from(expected_version) && !(is_day && matches!(version, 8 | 9)) {
     return Err(invalid(format!(
       "Source schema version {version} is not current ({expected_version}): {}",
       source.display()
@@ -295,7 +295,7 @@ fn load_capture(
   }
   let expected = if is_day { request_tables(version) } else { expected };
   validate_tables(&conn, "main", expected)?;
-  if is_day && version == 9 {
+  if is_day && version >= 9 {
     validate_body_layout(&conn)?;
   }
   let mut tables = Vec::new();
@@ -539,32 +539,20 @@ pub fn import_history(source_root: &Path, destination: &DbPaths, commit: bool) -
     databases: Vec::new(),
   };
   for (capture, alias) in captures.iter().zip(&aliases) {
-    let mut target_version = version(&tx, alias)?;
-    if capture.is_day && target_version == 8 && capture.version == 9 {
-      // Add the two empty tables alongside any existing inline rows. Qualifying
-      // the DDL keeps this upgrade in the same transaction as the entire import.
-      validate_tables(&tx, alias, request_tables(8))?;
-      let migration = &crate::requests::MIGRATIONS[8];
-      let schema = migration
-        .sql
-        .replace("CREATE TABLE ", &format!("CREATE TABLE {}.", quote(alias)))
-        .replace("CREATE INDEX ", &format!("CREATE INDEX {}.", quote(alias)));
-      tx.execute_batch(&schema)?;
-      tx.execute(
-        &format!(
-          "INSERT INTO {} (version, name, applied_ts) VALUES (?1, ?2, unixepoch())",
-          qualified(alias, "schema_migrations")
-        ),
-        (migration.version, migration.name),
-      )?;
-      target_version = 9;
-    }
-    if target_version != capture.version && !(capture.is_day && capture.version == 8 && target_version == 9) {
+    let target_version = version(&tx, alias)?;
+    let supported_day = capture.is_day && (8..=i64::from(crate::requests::latest_version())).contains(&target_version);
+    if target_version != capture.version && !supported_day {
       return Err(invalid(format!(
         "Schema version mismatch: {}",
         capture.destination.display()
       )));
     }
+    let target_version = if supported_day && target_version < capture.version {
+      upgrade_request_day(&tx, alias, target_version, capture.version)?;
+      capture.version
+    } else {
+      target_version
+    };
     let expected: Vec<_> = if capture.is_day {
       request_tables(target_version).to_vec()
     } else {
@@ -605,6 +593,34 @@ pub fn import_history(source_root: &Path, destination: &DbPaths, commit: bool) -
     tx.rollback()?;
   }
   Ok(report)
+}
+
+/// Keep a destination day upgrade in the same transaction as the import.
+fn upgrade_request_day(conn: &Connection, alias: &str, from: i64, to: i64) -> Result<()> {
+  validate_tables(conn, alias, request_tables(from))?;
+  let prefix = format!("{}.", quote(alias));
+  for migration in crate::requests::MIGRATIONS
+    .iter()
+    .filter(|migration| (from + 1..=to).contains(&i64::from(migration.version)))
+  {
+    let schema = match migration.version {
+      9 => migration
+        .sql
+        .replace("CREATE TABLE ", &format!("CREATE TABLE {prefix}"))
+        .replace("CREATE INDEX ", &format!("CREATE INDEX {prefix}")),
+      10 => migration.sql.replace("main.", &prefix),
+      _ => return Err(invalid("Unsupported request day upgrade")),
+    };
+    conn.execute_batch(&schema)?;
+    conn.execute(
+      &format!(
+        "INSERT INTO {} (version, name, applied_ts) VALUES (?1, ?2, unixepoch())",
+        qualified(alias, "schema_migrations")
+      ),
+      (migration.version, migration.name),
+    )?;
+  }
+  Ok(())
 }
 
 fn validate_target(capture: &Capture, captures: &[Capture], source_root: &Path) -> Result<()> {

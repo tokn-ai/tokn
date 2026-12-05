@@ -29,12 +29,14 @@ pub fn build_event_bus(cfg: &Config) -> Result<EventBusParts> {
 
   let requests_dir = if cfg.db.enabled {
     let paths = cfg.db.resolve_paths()?;
-    let request_handler = tokn_persistence::RequestEventHandler::with_options(
+    let request_handler = tokn_persistence::RequestEventHandler::with_body_delta_options(
       paths.requests_dir.clone(),
       tokn_persistence::RequestPersistenceOptions {
         record_request_bodies: cfg.db.record_request_bodies,
         body_max_bytes: cfg.db.body_max_bytes,
       },
+      cfg.db.body_delta_depth,
+      cfg.db.body_delta_window,
     )?;
     let usage_handler = tokn_persistence::UsageEventHandler::new(paths.usage_db)?;
     handlers.push(Box::new(request_handler));

@@ -17,6 +17,7 @@ use super::objects::{MAX_BODY_BYTES, MAX_OBJECTS};
 
 const PACK_METADATA_VERSION: u32 = 8;
 const LIVE_BODY_VERSION: u32 = 9;
+const DEEP_LIVE_BODY_VERSION: u32 = 10;
 // Copy existing tables in their historical order to preserve SQLite page layout in packs.
 const V8_COPY_ORDER: [&str; 5] = [
   "schema_migrations",
@@ -124,7 +125,7 @@ pub(super) fn load(
   let Some(version) = source_version(&tx).map_err(invalid_data)? else {
     return Ok(None);
   };
-  let has_live_bodies = version == LIVE_BODY_VERSION;
+  let has_live_bodies = version >= LIVE_BODY_VERSION;
   for name in ["application_id", "user_version"] {
     let value: i64 = tx
       .pragma_query_value(Some("source"), name, |row| row.get(0))
@@ -221,15 +222,21 @@ fn initialize_snapshot(conn: &Connection, version: u32) -> rusqlite::Result<()> 
 
 fn source_version(conn: &Connection) -> rusqlite::Result<Option<u32>> {
   let actual = schema(conn, "source")?;
-  let expected_version = if actual == schema(conn, "main")? {
-    PACK_METADATA_VERSION
-  } else {
+  let mut expected_version = (actual == schema(conn, "main")?).then_some(PACK_METADATA_VERSION);
+  if expected_version.is_none() {
     let expected = Connection::open_in_memory()?;
     initialize_snapshot(&expected, LIVE_BODY_VERSION)?;
-    if actual != schema(&expected, "main")? {
-      return Ok(None);
+    if actual == schema(&expected, "main")? {
+      expected_version = Some(LIVE_BODY_VERSION);
+    } else {
+      expected.execute_batch(crate::requests::MIGRATIONS[(DEEP_LIVE_BODY_VERSION - 1) as usize].sql)?;
+      if actual == schema(&expected, "main")? {
+        expected_version = Some(DEEP_LIVE_BODY_VERSION);
+      }
     }
-    LIVE_BODY_VERSION
+  }
+  let Some(expected_version) = expected_version else {
+    return Ok(None);
   };
   let version: Option<i64> = conn.query_row("SELECT max(version) FROM source.schema_migrations", [], |row| {
     row.get(0)
@@ -660,6 +667,72 @@ fn bounded_decode(reader: impl Read) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn captures_v9_and_deeper_live_body_chains_after_migration() -> anyhow::Result<()> {
+    use crate::migrate::{self, Bootstrap};
+    use crate::request_archive::encode_body_delta;
+    use sha2::{Digest, Sha256};
+
+    let directory = tempfile::tempdir()?;
+    let day = directory.path().join("day.db");
+    let mut db = Connection::open(&day)?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    initialize_snapshot(&db, LIVE_BODY_VERSION)?;
+    db.execute(
+      "INSERT INTO schema_migrations VALUES (?1,'body_objects',0)",
+      [LIVE_BODY_VERSION],
+    )?;
+    db.execute_batch(
+      "INSERT INTO request_connection(request_id,ts) VALUES('example',0);
+       INSERT INTO request_downstream(request_id) VALUES('example');",
+    )?;
+
+    let source = StableFile::open(&day)?;
+    let mut bytes = b"repeated request text ".repeat(40);
+    let mut hash: [u8; 32] = Sha256::digest(&bytes).into();
+    db.execute(
+      "INSERT INTO body_objects(hash,depth,size,payload) VALUES(?1,0,?2,?3)",
+      (&hash, bytes.len() as i64, &bytes),
+    )?;
+    for (version, depths) in [(LIVE_BODY_VERSION, 1..=4), (DEEP_LIVE_BODY_VERSION, 5..=16)] {
+      if version == DEEP_LIVE_BODY_VERSION {
+        migrate::apply(
+          &mut db,
+          &day,
+          "requests",
+          Bootstrap {
+            sql: crate::requests::BOOTSTRAP,
+          },
+          crate::requests::MIGRATIONS,
+        )?;
+      }
+      assert_eq!(migrate::read_current_version(&db)?, version);
+      for depth in depths {
+        let mut target = bytes.clone();
+        target.push(b'a' + depth);
+        let target_hash: [u8; 32] = Sha256::digest(&target).into();
+        let delta = encode_body_delta(&bytes, &target)?.unwrap();
+        db.execute(
+          "INSERT INTO body_objects VALUES(?1,?2,?3,?4,?5)",
+          (&target_hash, &hash, depth, target.len() as i64, delta),
+        )?;
+        bytes = target;
+        hash = target_hash;
+      }
+      db.execute(
+        "INSERT INTO request_bodies VALUES('example',0,?1,1)
+         ON CONFLICT(request_id,slot) DO UPDATE SET body_hash=excluded.body_hash",
+        [&hash],
+      )?;
+      assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+      let capture = load(&source, &mut |_| Ok(()), &mut |_| {})?.unwrap();
+      assert_eq!(capture.bodies.len(), 1);
+      assert_eq!(capture.bodies[0].flags, 1);
+      assert_eq!(capture.bytes(&capture.bodies[0]), bytes);
+    }
+    Ok(())
+  }
 
   #[test]
   fn shared_live_delta_base_is_verified_even_after_its_original_slots_are_gone() -> anyhow::Result<()> {

@@ -12,7 +12,9 @@
 use crate::migrate;
 use crate::request_files::RequestDayLock;
 use rusqlite::{params, Connection};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use time::macros::format_description;
 
@@ -72,6 +74,11 @@ pub const MIGRATIONS: &[migrate::Migration] = &[
     name: "body_objects",
     sql: include_str!("../../schemas/migrations/requests/0009_body_objects.sql"),
   },
+  migrate::Migration {
+    version: 10,
+    name: "body_delta_depth",
+    sql: include_str!("../../schemas/migrations/requests/0010_body_delta_depth.sql"),
+  },
 ];
 
 pub fn latest_version() -> u32 {
@@ -100,6 +107,8 @@ pub struct RequestsDb {
 struct DayConnection {
   connection: Connection,
   identity: same_file::Handle,
+  cache_scope: u64,
+  schema_version: u32,
 }
 
 impl RequestsDb {
@@ -139,7 +148,7 @@ impl RequestsDb {
 
   /// Borrow (or open) the day connection keyed by `day` (e.g. `"2026-05-19"`).
   /// The caller holds that day's lock while accessing the connection.
-  pub(crate) fn conn_for_day(&mut self, key: &str) -> Result<&mut Connection> {
+  fn conn_for_day(&mut self, key: &str) -> Result<&mut DayConnection> {
     let path = self.day_path(key);
     if self.conns.get(key).is_some_and(|cached| !cached.matches_path(&path)) {
       self.conns.remove(key);
@@ -156,15 +165,12 @@ impl RequestsDb {
     }
     self.order.retain(|k| k != key);
     self.order.push_back(key.to_string());
-    Ok(&mut self.conns.get_mut(key).expect("opened requests db").connection)
+    Ok(self.conns.get_mut(key).expect("opened requests db"))
   }
 
   /// Lock and open the pinned day for an existing request. An unknown request
   /// or a connection open failure preserves the stage's no-op behavior.
-  pub(crate) fn locked_conn_for_request(
-    &mut self,
-    request_id: &str,
-  ) -> Result<Option<(RequestDayLock, &mut Connection)>> {
+  fn locked_conn_for_request(&mut self, request_id: &str) -> Result<Option<(RequestDayLock, &mut DayConnection)>> {
     let Some(day) = self.pinned_day(request_id).map(str::to_owned) else {
       return Ok(None);
     };
@@ -209,9 +215,19 @@ impl RequestsDb {
 
 impl DayConnection {
   fn open(path: &Path) -> Result<Self> {
-    let connection = open_recording_day(path)?;
+    let (connection, schema_version) = open_recording_day(path)?;
     let identity = same_file::Handle::from_path(path)?;
-    Ok(Self { connection, identity })
+    // Let the writer retain its cache while idle without keeping a file handle
+    // open that could interfere with maintenance replacing or removing a day.
+    let mut scope = DefaultHasher::new();
+    path.hash(&mut scope);
+    identity.hash(&mut scope);
+    Ok(Self {
+      connection,
+      identity,
+      cache_scope: scope.finish(),
+      schema_version,
+    })
   }
 
   fn matches_path(&self, path: &Path) -> bool {
@@ -219,14 +235,16 @@ impl DayConnection {
   }
 }
 
-/// Finish an existing v8 day inline. Taking the normal migration backup of a
-/// large active day can wait for an explicit migration.
-fn open_recording_day(path: &Path) -> Result<Connection> {
+/// Finish v8 and v9 days using their existing storage. Backing up and rebuilding
+/// a large recording day can wait for an explicit schema migration.
+fn open_recording_day(path: &Path) -> Result<(Connection, u32)> {
   let mut connection = Connection::open(path)?;
-  if migrate::read_current_version(&connection)? != 8 {
-    migrate_day(&mut connection, path)?;
+  let version = migrate::read_current_version(&connection)?;
+  if matches!(version, 8 | 9) {
+    return Ok((connection, version));
   }
-  Ok(connection)
+  migrate_day(&mut connection, path)?;
+  Ok((connection, version.max(latest_version())))
 }
 
 /// Open a single day file (creating + migrating as needed).
@@ -325,7 +343,7 @@ pub fn read_request_row(
     if !path.exists() {
       continue;
     }
-    let conn = open_recording_day(&path)?;
+    let (conn, _) = open_recording_day(&path)?;
     crate::request_files::begin_read(&conn)?;
     if let Some(row) = select_row(&conn, request_id)? {
       return Ok(Some(row));
@@ -531,6 +549,58 @@ mod tests {
     for (db, id) in [(&old_conn, "inline"), (&next, "object")] {
       assert_eq!(select_row(db, id).unwrap().unwrap()["outbound_resp_body"], "payload");
     }
+  }
+
+  #[test]
+  fn writer_keeps_active_v9_depth_until_a_new_day() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let old = dir.path().join("2000-01-01.db");
+    let conn = Connection::open(&old)?;
+    migrate::ensure_schema_table(&conn)?;
+    for migration in &MIGRATIONS[..9] {
+      conn.execute_batch(migration.sql)?;
+      conn.execute(
+        "INSERT INTO schema_migrations VALUES (?1,?2,0)",
+        (migration.version, migration.name),
+      )?;
+    }
+    drop(conn);
+    let mut writer =
+      RequestEventHandler::with_body_delta_options(dir.path().to_owned(), RequestPersistenceOptions::default(), 16, 1)?;
+    for (day, ts, version, depth) in [
+      ("2000-01-01", 946_684_800_000, 9, 1),
+      ("2000-01-02", 946_771_200_000, 10, 6),
+    ] {
+      let mut body: Vec<_> = (0..8192).map(|i| (i * 7 % 251) as u8).collect();
+      for i in 0..7u8 {
+        let id = format!("turn-{i}");
+        body.push(i);
+        writer.on_started(&id, 0, ts, None)?;
+        writer.on_extract(
+          &id,
+          0,
+          "model",
+          false,
+          Some("session"),
+          None,
+          None,
+          &tokn_headers::HeaderMap::new(),
+          &bytes::Bytes::copy_from_slice(&body),
+        )?;
+        writer.on_completed(&id, 0, ts)?;
+      }
+      let conn = Connection::open(dir.path().join(format!("{day}.db")))?;
+      assert_eq!(migrate::read_current_version(&conn)?, version);
+      let last_depth: u8 = conn.query_row(
+        "SELECT depth FROM request_bodies JOIN body_objects ON body_hash=hash WHERE request_id='turn-6' AND slot=0",
+        [],
+        |row| row.get(0),
+      )?;
+      assert_eq!(last_depth, depth);
+      assert_eq!(bodies::read(&conn, "turn-6", 0)?, Some((body, 0)));
+    }
+    assert!(!migrate::backup_path(&old).exists());
+    Ok(())
   }
 
   #[test]

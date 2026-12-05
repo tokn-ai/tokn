@@ -56,12 +56,14 @@ impl RuntimeEvents {
     let mut handlers: Vec<Box<dyn EventHandler>> = Vec::new();
     let requests_dir = if persistence.enabled() {
       let paths = persistence.resolve_paths()?;
-      handlers.push(Box::new(RequestEventHandler::with_options(
+      handlers.push(Box::new(RequestEventHandler::with_body_delta_options(
         paths.requests_dir.clone(),
         RequestPersistenceOptions {
           record_request_bodies: persistence.record_request_bodies(),
           body_max_bytes: persistence.body_max_bytes(),
         },
+        persistence.body_delta_depth(),
+        persistence.body_delta_window(),
       )?));
       handlers.push(Box::new(UsageEventHandler::new(paths.usage_db)?));
       if persistence.record_sessions() {

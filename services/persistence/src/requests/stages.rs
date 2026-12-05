@@ -10,15 +10,16 @@
 //! [`RequestsDb`] stays the low-level day-rotated connection cache and
 //! `request_id → day` index used to route updates to the correct file.
 
-use super::{bodies, composite_request_id, RequestsDb};
+use super::{bodies, composite_request_id, DayConnection, RequestsDb};
 use crate::request_archive::{
   FIELDS, INBOUND_REQUEST_SLOT, INBOUND_RESPONSE_SLOT, OUTBOUND_REQUEST_SLOT, OUTBOUND_RESPONSE_SLOT,
 };
 use crate::{headers_json, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, OptionalExtension};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 use tokn_core::event::{Event, EventHandler};
+use tokn_core::request_body_storage::{DEFAULT_DELTA_DEPTH, DEFAULT_DELTA_WINDOW, MAX_DELTA_DEPTH, MAX_DELTA_WINDOW};
 use tokn_core::request_classification::RequestClassification;
 use tokn_core::request_event::{
   IngressRejection, RecordEvent, RequestEndpoint, RequestEventPayload, Stage, StageEvent,
@@ -30,6 +31,8 @@ use tokn_core::request_event::{
 /// cache.
 pub struct RequestEventHandler {
   db: RequestsDb,
+  body_cache: bodies::BodyCache,
+  body_delta: BodyDeltaOptions,
   options: RequestPersistenceOptions,
 }
 
@@ -51,6 +54,12 @@ impl Default for RequestPersistenceOptions {
   }
 }
 
+#[derive(Clone, Copy)]
+struct BodyDeltaOptions {
+  depth: u8,
+  window: u8,
+}
+
 pub struct InboundConnectionUpdate<'a> {
   user: Option<&'a str>,
   api_key_id: Option<&'a str>,
@@ -64,7 +73,9 @@ pub struct InboundConnectionUpdate<'a> {
 
 struct RecordWriter<'a> {
   id: &'a str,
-  conn: &'a mut Connection,
+  conn: &'a mut DayConnection,
+  body_cache: &'a mut bodies::BodyCache,
+  body_delta: BodyDeltaOptions,
   options: RequestPersistenceOptions,
 }
 
@@ -74,10 +85,47 @@ impl RequestEventHandler {
   }
 
   pub fn with_options(requests_dir: PathBuf, options: RequestPersistenceOptions) -> Result<Self> {
+    Self::with_body_delta_options(requests_dir, options, DEFAULT_DELTA_DEPTH, DEFAULT_DELTA_WINDOW)
+  }
+
+  /// Set the maximum delta depth and the number of preceding session turns to search.
+  /// A depth of zero keeps deduplication and disables delta encoding.
+  pub fn with_body_delta_options(
+    requests_dir: PathBuf,
+    options: RequestPersistenceOptions,
+    depth: u8,
+    window: u8,
+  ) -> Result<Self> {
+    if depth > MAX_DELTA_DEPTH || !(1..=MAX_DELTA_WINDOW).contains(&window) {
+      return Err(
+        std::io::Error::new(
+          std::io::ErrorKind::InvalidInput,
+          "invalid request body delta depth or window",
+        )
+        .into(),
+      );
+    }
     Ok(Self {
       db: RequestsDb::new(requests_dir)?,
+      body_cache: bodies::BodyCache::default(),
+      body_delta: BodyDeltaOptions { depth, window },
       options,
     })
+  }
+}
+
+impl DayConnection {
+  fn body_writer<'conn, 'cache>(
+    &'conn mut self,
+    cache: &'cache mut bodies::BodyCache,
+    options: BodyDeltaOptions,
+  ) -> Result<bodies::Writer<'conn, 'cache>> {
+    let tx = self.connection.transaction()?;
+    if self.schema_version <= 9 {
+      return Ok(bodies::Writer::new(tx, None, options.depth.min(4), 1));
+    }
+    cache.set_scope(self.cache_scope);
+    Ok(bodies::Writer::new(tx, Some(cache), options.depth, options.window))
   }
 }
 
@@ -163,6 +211,8 @@ impl RequestEventHandler {
     let writer = RecordWriter {
       id: &id,
       conn,
+      body_cache: &mut self.body_cache,
+      body_delta: self.body_delta,
       options: self.options,
     };
     match record {
@@ -212,6 +262,8 @@ impl RequestEventHandler {
     write(RecordWriter {
       id,
       conn,
+      body_cache: &mut self.body_cache,
+      body_delta: self.body_delta,
       options: self.options,
     })
   }
@@ -229,7 +281,7 @@ impl RequestEventHandler {
     let day = self.db.request_day_or_ts(&id, rejection.started_ts);
     let _lock = self.db.lock_day(&day)?;
     let conn = self.db.conn_for_day(&day)?;
-    let transaction = conn.transaction()?;
+    let mut transaction = conn.body_writer(&mut self.body_cache, self.body_delta)?;
     let error = format!("ingress: {}", rejection.error);
     transaction.execute(
       "INSERT INTO request_connection (request_id, ts, ver, endpoint, status, request_error, user)
@@ -276,8 +328,8 @@ impl RequestEventHandler {
     )?;
     let headers = headers_json(&rejection.headers);
     if bodies::has_body_store(&transaction)? {
-      bodies::write(&transaction, &id, INBOUND_REQUEST_SLOT, None, None)?;
-      bodies::write(&transaction, &id, INBOUND_RESPONSE_SLOT, None, None)?;
+      transaction.write(&id, INBOUND_REQUEST_SLOT, None, None)?;
+      transaction.write(&id, INBOUND_RESPONSE_SLOT, None, None)?;
     }
     transaction.execute(
       "INSERT INTO request_downstream (
@@ -333,7 +385,7 @@ impl RequestEventHandler {
 
   fn write_started(&mut self, id: &str, day: String, ts: i64, endpoint: Option<&RequestEndpoint>) -> Result<()> {
     let conn = self.db.conn_for_day(&day)?;
-    conn.execute(
+    conn.connection.execute(
       "INSERT INTO request_connection (request_id, ts, ver, endpoint)
        VALUES (?1, ?2, ?3, ?4)
        ON CONFLICT(request_id) DO UPDATE SET
@@ -373,7 +425,7 @@ impl RequestEventHandler {
       tracing::warn!(request_id = %id, "requests Extract without prior Started");
       return Ok(());
     };
-    let tx = conn.transaction()?;
+    let mut tx = conn.body_writer(&mut self.body_cache, self.body_delta)?;
     tx.execute(
       "INSERT INTO request_metadata (request_id, model, session_id)
        VALUES (?1, ?2, ?3)
@@ -383,7 +435,7 @@ impl RequestEventHandler {
       params![id, model, session_id],
     )?;
     patch_params_json(&tx, &id, params_patch(initiator, stream, request_classification))?;
-    let inline = write_body(&tx, &id, INBOUND_REQUEST_SLOT, Some(&hdr_json), persisted_body)?;
+    let inline = write_body(&mut tx, &id, INBOUND_REQUEST_SLOT, Some(&hdr_json), persisted_body)?;
     tx.execute(
       "INSERT INTO request_downstream (request_id, inbound_req_headers, inbound_req_body)
        VALUES (?1, ?2, ?3)
@@ -409,7 +461,7 @@ impl RequestEventHandler {
       tracing::warn!(request_id = %id, "requests Resolve without prior Started");
       return Ok(());
     };
-    conn.execute(
+    conn.connection.execute(
       "INSERT INTO request_metadata (request_id, account_id, provider_id)
        VALUES (?1, ?2, ?3)
        ON CONFLICT(request_id) DO UPDATE SET
@@ -432,8 +484,8 @@ impl RequestEventHandler {
       tracing::warn!(request_id = %id, "requests BuildHeaders without prior Started");
       return Ok(());
     };
-    let tx = conn.transaction()?;
-    normalize_pending_body(&tx, &id, OUTBOUND_REQUEST_SLOT, outbound_req_headers, &hdr_json)?;
+    let mut tx = conn.body_writer(&mut self.body_cache, self.body_delta)?;
+    normalize_pending_body(&mut tx, &id, OUTBOUND_REQUEST_SLOT, outbound_req_headers, &hdr_json)?;
     tx.execute(
       "INSERT INTO request_upstream (request_id, outbound_req_headers)
        VALUES (?1, ?2)
@@ -452,8 +504,8 @@ impl RequestEventHandler {
       tracing::warn!(request_id = %id, "requests ConvertRequest without prior Started");
       return Ok(());
     };
-    let tx = conn.transaction()?;
-    let inline = write_body(&tx, &id, OUTBOUND_REQUEST_SLOT, None, persisted_body)?;
+    let mut tx = conn.body_writer(&mut self.body_cache, self.body_delta)?;
+    let inline = write_body(&mut tx, &id, OUTBOUND_REQUEST_SLOT, None, persisted_body)?;
     tx.execute(
       "INSERT INTO request_upstream (request_id, outbound_req_body)
        VALUES (?1, ?2)
@@ -511,10 +563,10 @@ impl RequestEventHandler {
       tracing::warn!(request_id = %id, "requests ConvertResponse without prior Started");
       return Ok(());
     };
-    let tx = conn.transaction()?;
+    let mut tx = conn.body_writer(&mut self.body_cache, self.body_delta)?;
     let inline = match inbound_resp_body {
       Some(body) => write_body(
-        &tx,
+        &mut tx,
         &id,
         INBOUND_RESPONSE_SLOT,
         Some(&hdr_json),
@@ -523,7 +575,7 @@ impl RequestEventHandler {
       None => {
         // Streaming and opaque responses report headers separately from their
         // captured body. Preserve an earlier transport record if it arrived first.
-        normalize_pending_body(&tx, &id, INBOUND_RESPONSE_SLOT, inbound_resp_headers, &hdr_json)?;
+        normalize_pending_body(&mut tx, &id, INBOUND_RESPONSE_SLOT, inbound_resp_headers, &hdr_json)?;
         None
       }
     };
@@ -551,7 +603,7 @@ impl RequestEventHandler {
       tracing::warn!(request_id = %id, "requests Error without prior Started");
       return Ok(());
     };
-    conn.execute(
+    conn.connection.execute(
       "UPDATE request_connection SET request_error = ?2 WHERE request_id = ?1",
       params![id, formatted],
     )?;
@@ -565,7 +617,7 @@ impl RequestEventHandler {
       tracing::warn!(request_id = %id, "requests Completed without prior Started");
       return Ok(());
     };
-    patch_ctx_json(conn, &id, one_i64("latency_ms", latency_ms))?;
+    patch_ctx_json(&conn.connection, &id, one_i64("latency_ms", latency_ms))?;
     self.db.clear_request(&id);
     Ok(())
   }
@@ -643,7 +695,7 @@ impl RequestEventHandler {
 impl RecordWriter<'_> {
   fn inbound_connection(self, update: InboundConnectionUpdate<'_>) -> Result<()> {
     let id = self.id;
-    let conn = self.conn;
+    let conn = &self.conn.connection;
     let mut ctx = Map::new();
     if let Some(local_addr) = update.local_addr {
       ctx.insert("local_addr".to_string(), Value::String(local_addr.to_string()));
@@ -677,8 +729,8 @@ impl RecordWriter<'_> {
     let conn = self.conn;
     let hdr_json = headers_json(headers);
     let persisted_body = persisted_body(self.options, body);
-    let tx = conn.transaction()?;
-    let inline = write_body(&tx, id, OUTBOUND_REQUEST_SLOT, Some(&hdr_json), persisted_body)?;
+    let mut tx = conn.body_writer(self.body_cache, self.body_delta)?;
+    let inline = write_body(&mut tx, id, OUTBOUND_REQUEST_SLOT, Some(&hdr_json), persisted_body)?;
     tx.execute(
       "INSERT INTO request_upstream (
          request_id,
@@ -703,8 +755,8 @@ impl RecordWriter<'_> {
     let id = self.id;
     let conn = self.conn;
     let hdr_json = headers_json(headers);
-    let tx = conn.transaction()?;
-    normalize_pending_body(&tx, id, OUTBOUND_RESPONSE_SLOT, headers, &hdr_json)?;
+    let mut tx = conn.body_writer(self.body_cache, self.body_delta)?;
+    normalize_pending_body(&mut tx, id, OUTBOUND_RESPONSE_SLOT, headers, &hdr_json)?;
     tx.execute(
       "INSERT INTO request_upstream (request_id, outbound_resp_status, outbound_resp_headers)
        VALUES (?1, ?2, ?3)
@@ -722,8 +774,8 @@ impl RecordWriter<'_> {
     let id = self.id;
     let conn = self.conn;
     let persisted_body = persisted_body(self.options, body);
-    let tx = conn.transaction()?;
-    let inline = write_body(&tx, id, OUTBOUND_RESPONSE_SLOT, None, persisted_body)?;
+    let mut tx = conn.body_writer(self.body_cache, self.body_delta)?;
+    let inline = write_body(&mut tx, id, OUTBOUND_RESPONSE_SLOT, None, persisted_body)?;
     tx.execute(
       "INSERT INTO request_upstream (request_id, outbound_resp_body)
        VALUES (?1, ?2)
@@ -739,8 +791,8 @@ impl RecordWriter<'_> {
     let id = self.id;
     let conn = self.conn;
     let persisted_body = persisted_body(self.options, body);
-    let tx = conn.transaction()?;
-    let inline = write_body(&tx, id, INBOUND_RESPONSE_SLOT, None, persisted_body)?;
+    let mut tx = conn.body_writer(self.body_cache, self.body_delta)?;
+    let inline = write_body(&mut tx, id, INBOUND_RESPONSE_SLOT, None, persisted_body)?;
     tx.execute(
       "INSERT INTO request_downstream (request_id, inbound_resp_body)
        VALUES (?1, ?2)
@@ -754,7 +806,7 @@ impl RecordWriter<'_> {
 
   fn usage(self, usage: &tokn_core::db::Usage) -> Result<()> {
     let id = self.id;
-    let conn = self.conn;
+    let conn = &self.conn.connection;
     let usage_json = usage_json(usage);
     conn.execute(
       "INSERT INTO request_metadata (request_id, usage_json)
@@ -770,7 +822,7 @@ impl RecordWriter<'_> {
 /// Header-only events can supply or correct the encoding after a body arrived.
 /// An undecoded capture still has its original bytes, so try the updated headers.
 fn normalize_pending_body(
-  tx: &Transaction<'_>,
+  tx: &mut bodies::Writer<'_, '_>,
   id: &str,
   slot: u8,
   headers: &tokn_headers::HeaderMap,
@@ -788,7 +840,7 @@ fn normalize_pending_body(
       .optional()?;
     if let Some(raw_hash) = raw_hash {
       let wire = bodies::read_object(tx, &raw_hash)?;
-      bodies::write(tx, id, slot, Some(hdr_json), Some(&wire))?;
+      tx.write(id, slot, Some(hdr_json), Some(&wire))?;
     }
   }
   Ok(())
@@ -797,7 +849,7 @@ fn normalize_pending_body(
 /// Store the body and its capture flags together, returning the value to bind to
 /// the inline column. Days opened under the older schema still use that column.
 fn write_body<'a>(
-  tx: &Transaction<'_>,
+  tx: &mut bodies::Writer<'_, '_>,
   id: &str,
   slot: u8,
   headers: Option<&[u8]>,
@@ -821,7 +873,7 @@ fn write_body<'a>(
   } else {
     headers
   };
-  bodies::write(tx, id, slot, headers, body)?;
+  tx.write(id, slot, headers, body)?;
   Ok(None)
 }
 
@@ -918,6 +970,7 @@ fn usage_json(usage: &tokn_core::db::Usage) -> Option<String> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use rusqlite::Connection;
 
   #[test]
   fn a_record_before_midnight_keeps_later_stages_on_its_original_day() {
